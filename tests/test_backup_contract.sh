@@ -50,11 +50,28 @@ if printf '%s\n' "$body" | grep -nE '"tar [^"]*" \.\. (restore_path|filepath|par
 	fail "tar invocations must shellquote file paths"
 fi
 
+# 备份目录不得位于状态目录 (.openclaw) 之内，防止完整备份递归打包旧备份
+if printf '%s\n' "$body" | grep -Fq 'local backup_dir = oc_data_dir'; then
+	fail "backup_dir must not live inside OPENCLAW_STATE_DIR"
+fi
+printf '%s\n' "$body" | grep -Fq 'local backup_dir = install_path .. "/data/backups"' || fail "backup_dir must be placed at install_path/data/backups"
+printf '%s\n' "$body" | grep -Fq 'Content-Length' || fail "download must emit Content-Length header"
+chunk_b64=$(printf '%s\n' "$body" | sed -n 's/.*chunk_b64[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+if [ -z "$chunk_b64" ] || [ "$chunk_b64" -gt 65536 ]; then
+	fail "upload chunk_b64 must stay <= 65536 to fit LuCI HTTP_MAX_CONTENT (100KB)"
+fi
+
 # 前端入口
 grep -Fq 'function ocDownloadBackup(' "$BASIC" || fail "backup dialog must offer download"
 grep -Fq 'function ocUploadBackup(' "$BASIC" || fail "backup dialog must offer upload"
 grep -Fq 'action=upload_chunk' "$BASIC" || fail "upload must be chunked"
 grep -Fq 'd.textContent=' "$BASIC" || fail "backup messages from the server must be written with textContent"
+# CBI 页面处于 <form> 内，列表中的按钮必须显式声明 type="button"，否则点击会提交表单刷新页面中断下载
+for fn in ocRestoreBackup ocDownloadBackup ocDeleteBackup; do
+	line=$(grep -F "onclick=\\\\\"${fn}(" "$BASIC" || true)
+	[ -n "$line" ] || fail "missing button handler for ${fn}"
+	printf '%s\n' "$line" | grep -Fq 'type=\\"button\\"' || fail "${fn} button must declare type=\"button\""
+done
 
 # 打包: 新模块必须进入三条打包路径
 grep -Fq 'luasrc/openclaw/backup.lua' "$REPO_ROOT/Makefile" || fail "Makefile must install openclaw/backup.lua"
