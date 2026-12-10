@@ -1285,21 +1285,17 @@ function action_backup()
 
 	-- NODE_ICU_DATA: musl 小 ICU 构建的 Node.js 缺少它时 OpenClaw 启动即崩溃
 	-- (Invalid regular expression ... \p{Extended_Pictographic})，备份因此从未成功过。
-	local env_prefix = string.format(
-		"HOME=%s OPENCLAW_HOME=%s " ..
-		"OPENCLAW_STATE_DIR=%s OPENCLAW_CONFIG_PATH=%s " ..
-		"NODE_ICU_DATA=%s PATH=%s:%s:$PATH ",
-		shellquote(install_path .. "/data"), shellquote(install_path .. "/data"),
-		shellquote(install_path .. "/data/.openclaw"), shellquote(install_path .. "/data/.openclaw/openclaw.json"),
-		shellquote(install_path .. "/node/share/icu"),
-		shellquote(install_path .. "/node/bin"), shellquote(install_path .. "/global/bin")
-	)
+	-- 必须以 openclaw 用户 + export 环境变量 + TMPDIR 运行 CLI：
+	-- OpenClaw 2026.9.36+ 以 root (UID 0) 访问属主为 openclaw 的 data/.cache/openclaw-0 会报 Unsafe fallback temp dir。
+	local data_dir = install_path .. "/data"
+	local oc_data_dir = data_dir .. "/.openclaw"
+	local tmp_dir = data_dir .. "/.tmp"
+	local cache_dir = data_dir .. "/.cache"
 	local cli = shellquote(node_bin) .. " " .. shellquote(oc_entry)
 
 	-- 备份目录必须位于 OPENCLAW_STATE_DIR (.openclaw) 之外，避免完整备份递归打包已有备份
 	-- 与 openclaw-upgrade-state.sh / oc-config.sh 统一使用 data/backups，并兼容迁移旧位置 data/.openclaw/backups
-	local oc_data_dir = install_path .. "/data/.openclaw"
-	local backup_dir = install_path .. "/data/backups"
+	local backup_dir = data_dir .. "/backups"
 	local legacy_backup_dir = oc_data_dir .. "/backups"
 	local legacy_iter = nixio.fs.dir(legacy_backup_dir)
 	if legacy_iter then
@@ -1321,7 +1317,42 @@ function action_backup()
 			end
 		end
 	end
-	local cd_prefix = "mkdir -p " .. shellquote(backup_dir) .. " && cd " .. shellquote(backup_dir) .. " && "
+
+	local function run_backup_cli(subcmd)
+		local state_db_dir = oc_data_dir .. "/state"
+		local prep = string.format(
+			"mkdir -p %s %s %s 2>/dev/null; " ..
+			"if id openclaw >/dev/null 2>&1; then " ..
+			"chown openclaw:openclaw %s %s %s %s 2>/dev/null || true; " ..
+			"chown -R openclaw:openclaw %s %s 2>/dev/null || true; " ..
+			"[ -d %s ] && chown -R openclaw:openclaw %s 2>/dev/null || true; " ..
+			"chmod 700 %s 2>/dev/null || true; " ..
+			"chmod 755 %s %s 2>/dev/null || true; " ..
+			"fi; ",
+			shellquote(backup_dir), shellquote(tmp_dir), shellquote(cache_dir),
+			shellquote(data_dir), shellquote(backup_dir), shellquote(tmp_dir), shellquote(cache_dir),
+			shellquote(tmp_dir), shellquote(cache_dir),
+			shellquote(state_db_dir), shellquote(state_db_dir),
+			shellquote(backup_dir),
+			shellquote(tmp_dir), shellquote(cache_dir)
+		)
+		local inner = string.format(
+			"cd %s && export HOME=%s OPENCLAW_HOME=%s OPENCLAW_STATE_DIR=%s OPENCLAW_CONFIG_PATH=%s " ..
+			"NODE_ICU_DATA=%s TMPDIR=%s PATH=%s:%s:$PATH && %s %s",
+			shellquote(backup_dir),
+			shellquote(data_dir), shellquote(data_dir),
+			shellquote(oc_data_dir), shellquote(oc_data_dir .. "/openclaw.json"),
+			shellquote(install_path .. "/node/share/icu"),
+			shellquote(tmp_dir),
+			shellquote(install_path .. "/node/bin"), shellquote(install_path .. "/global/bin"),
+			cli, subcmd
+		)
+		local full_cmd = prep .. openclaw_user_runner_cmd() ..
+			"if [ \"$(id -u 2>/dev/null || echo 1)\" = \"0\" ] && id openclaw >/dev/null 2>&1; then " ..
+			"_oc_as_openclaw " .. shellquote(inner) .. " 2>&1; " ..
+			"else sh -c " .. shellquote(inner) .. " 2>&1; fi"
+		return sys.exec(full_cmd) or ""
+	end
 
 	local function list_backup_names()
 		local names = {}
@@ -1403,15 +1434,15 @@ function action_backup()
 
 	if action == "create" then
 		local only_config = http.formvalue("only_config") or "1"
-		local backup_cmd
+		local subcmd
 		if only_config == "1" then
-			backup_cmd = cd_prefix .. env_prefix .. cli .. " backup create --only-config --no-include-workspace 2>&1"
+			subcmd = "backup create --only-config --no-include-workspace"
 		else
-			backup_cmd = cd_prefix .. env_prefix .. cli .. " backup create --no-include-workspace 2>&1"
+			subcmd = "backup create --no-include-workspace"
 		end
-		local output = sys.exec(backup_cmd) or ""
+		local output = run_backup_cli(subcmd)
 		-- 完整备份可能输出到 HOME，移动到 backup_dir
-		sys.exec("mv " .. shellquote(install_path .. "/data") .. "/*-openclaw-backup.tar.gz " .. shellquote(backup_dir) .. "/ 2>/dev/null")
+		sys.exec("mv " .. shellquote(data_dir) .. "/*-openclaw-backup.tar.gz " .. shellquote(backup_dir) .. "/ 2>/dev/null")
 		-- 以归档实际落盘为准判断成败，CLI 崩溃时不能返回 ok
 		local reported = output:match("([%S]+%-openclaw%-backup%.tar%.gz)")
 		local created = reported and oc_backup.valid_name(reported:match("([^/]+)$") or "")
@@ -1434,7 +1465,7 @@ function action_backup()
 			return
 		end
 		local latest = backup_dir .. "/" .. names[1].name
-		local output = sys.exec(env_prefix .. cli .. " backup verify " .. shellquote(latest) .. " 2>&1")
+		local output = run_backup_cli("backup verify " .. shellquote(latest))
 		reply({
 			status = "ok",
 			action = "verify",
