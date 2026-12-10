@@ -36,5 +36,9 @@ grep -Fq "result.backup_verified" "$CONTROLLER" || fail "status API should repor
 grep -Fq "result.migration_started" "$CONTROLLER" || fail "status API should report upgrade transaction migration_started"
 grep -Fq "result.rollback_mode" "$CONTROLLER" || fail "status API should report upgrade transaction rollback_mode"
 grep -Fq "result.error_code" "$CONTROLLER" || fail "status API should report upgrade transaction error_code"
+if grep -Fq 'stat -c %Y /proc/' "$CONTROLLER"; then
+	fail "status API uptime must not rely on external stat binary (missing on BusyBox)"
+fi
+grep -Fq '"/proc/uptime"' "$CONTROLLER" || fail "status API uptime should read /proc/uptime directly"
 
 echo "ok"
