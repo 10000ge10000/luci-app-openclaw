@@ -1265,9 +1265,31 @@ function action_backup()
 	)
 	local cli = shellquote(node_bin) .. " " .. shellquote(oc_entry)
 
-	-- 备份目录 (openclaw backup create 输出到 CWD，需要 cd)
+	-- 备份目录必须位于 OPENCLAW_STATE_DIR (.openclaw) 之外，避免完整备份递归打包已有备份
+	-- 与 openclaw-upgrade-state.sh / oc-config.sh 统一使用 data/backups，并兼容迁移旧位置 data/.openclaw/backups
 	local oc_data_dir = install_path .. "/data/.openclaw"
-	local backup_dir = oc_data_dir .. "/backups"
+	local backup_dir = install_path .. "/data/backups"
+	local legacy_backup_dir = oc_data_dir .. "/backups"
+	local legacy_iter = nixio.fs.dir(legacy_backup_dir)
+	if legacy_iter then
+		local migrated = false
+		for name in legacy_iter do
+			if oc_backup.valid_name(name) then
+				local src = legacy_backup_dir .. "/" .. name
+				local st = nixio.fs.stat(src)
+				if st and st.type == "reg" then
+					if not migrated then
+						sys.exec("mkdir -p " .. shellquote(backup_dir))
+						migrated = true
+					end
+					local dst = backup_dir .. "/" .. name
+					if not nixio.fs.stat(dst, "type") then
+						os.rename(src, dst)
+					end
+				end
+			end
+		end
+	end
 	local cd_prefix = "mkdir -p " .. shellquote(backup_dir) .. " && cd " .. shellquote(backup_dir) .. " && "
 
 	local function list_backup_names()
@@ -1354,7 +1376,7 @@ function action_backup()
 		if only_config == "1" then
 			backup_cmd = cd_prefix .. env_prefix .. cli .. " backup create --only-config --no-include-workspace 2>&1"
 		else
-			backup_cmd = cd_prefix .. "HOME=" .. shellquote(backup_dir) .. " " .. env_prefix .. cli .. " backup create --no-include-workspace 2>&1"
+			backup_cmd = cd_prefix .. env_prefix .. cli .. " backup create --no-include-workspace 2>&1"
 		end
 		local output = sys.exec(backup_cmd) or ""
 		-- 完整备份可能输出到 HOME，移动到 backup_dir
@@ -1495,6 +1517,7 @@ function action_backup()
 			reply({ status = "error", message = name })
 			return
 		end
+		local st = nixio.fs.stat(path)
 		local f = io.open(path, "rb")
 		if not f then
 			reply({ status = "error", message = "无法读取备份文件" })
@@ -1502,11 +1525,21 @@ function action_backup()
 		end
 		http.header("Content-Disposition", 'attachment; filename="' .. name .. '"')
 		http.header("Cache-Control", "no-store")
+		if st and st.size then
+			http.header("Content-Length", tostring(st.size))
+		end
 		http.prepare_content("application/gzip")
+		-- OpenWrt 23.05+ (ucode LuCI) 下 luci.http.write() 走 L.print() 会被 render_action() 整包缓存在内存，
+		-- 直接调用 _G.L.http:write() 可绕过缓冲流式写出，避免大备份 OOM 或超时；旧版 Lua LuCI 回退到 http.write()。
+		local use_ucode_stream = (_G.L and _G.L.http and _G.L.http.write ~= nil)
 		while true do
 			local block = f:read(65536)
 			if not block then break end
-			http.write(block)
+			if use_ucode_stream then
+				_G.L.http:write(block)
+			else
+				http.write(block)
+			end
 		end
 		f:close()
 	elseif action == "upload_begin" then
@@ -1533,7 +1566,7 @@ function action_backup()
 			return
 		end
 		f:close()
-		reply({ status = "ok", upload_id = id, chunk_b64 = 262144 })
+		reply({ status = "ok", upload_id = id, chunk_b64 = 65536 })
 	elseif action == "upload_chunk" then
 		local id = oc_backup.valid_upload_id(http.formvalue("upload_id"))
 		local offset = tonumber(http.formvalue("offset") or "")
