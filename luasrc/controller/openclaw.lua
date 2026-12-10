@@ -711,15 +711,46 @@ function action_status()
 			-- 内存 (VmRSS from /proc)
 			local rss = sys.exec("awk '/VmRSS/{print $2}' /proc/" .. pid .. "/status 2>/dev/null"):gsub("%s+", "")
 			result.memory_kb = tonumber(rss) or 0
-			-- 运行时间
-			local stat_time = sys.exec("stat -c %Y /proc/" .. pid .. " 2>/dev/null"):gsub("%s+", "")
-			local start_ts = tonumber(stat_time) or 0
-			if start_ts > 0 then
-				local uptime_s = os.time() - start_ts
-				local hours = math.floor(uptime_s / 3600)
+			-- 运行时间: 直接读取 /proc/uptime 与 /proc/<pid>/stat (不依赖 BusyBox 缺失的 stat 命令，也不受 NTP 校时影响)
+			local uptime_s
+			local uf = io.open("/proc/uptime", "r")
+			local sf = io.open("/proc/" .. pid .. "/stat", "r")
+			if uf and sf then
+				local sys_up = tonumber((uf:read("*l") or ""):match("^([%d%.]+)"))
+				local stat_line = sf:read("*l") or ""
+				local rest = stat_line:match("^.*%)%s+(.+)$")
+				if sys_up and rest then
+					local idx, start_ticks = 0, nil
+					for tok in rest:gmatch("%S+") do
+						idx = idx + 1
+						if idx == 20 then
+							start_ticks = tonumber(tok)
+							break
+						end
+					end
+					if start_ticks then
+						uptime_s = math.floor(sys_up - start_ticks / 100)
+					end
+				end
+			end
+			if uf then uf:close() end
+			if sf then sf:close() end
+			if not uptime_s then
+				local ok_fs, nfs = pcall(require, "nixio.fs")
+				local mtime = ok_fs and nfs and nfs.stat("/proc/" .. pid, "mtime") or 0
+				if mtime and mtime > 0 then
+					uptime_s = os.time() - mtime
+				end
+			end
+			if uptime_s then
+				if uptime_s < 0 then uptime_s = 0 end
+				local days = math.floor(uptime_s / 86400)
+				local hours = math.floor((uptime_s % 86400) / 3600)
 				local mins = math.floor((uptime_s % 3600) / 60)
 				local secs = uptime_s % 60
-				if hours > 0 then
+				if days > 0 then
+					result.uptime = string.format("%dd %dh %dm", days, hours, mins)
+				elseif hours > 0 then
 					result.uptime = string.format("%dh %dm %ds", hours, mins, secs)
 				elseif mins > 0 then
 					result.uptime = string.format("%dm %ds", mins, secs)
