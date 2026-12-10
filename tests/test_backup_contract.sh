@@ -54,7 +54,9 @@ fi
 if printf '%s\n' "$body" | grep -Fq 'local backup_dir = oc_data_dir'; then
 	fail "backup_dir must not live inside OPENCLAW_STATE_DIR"
 fi
-printf '%s\n' "$body" | grep -Fq 'local backup_dir = install_path .. "/data/backups"' || fail "backup_dir must be placed at install_path/data/backups"
+printf '%s\n' "$body" | grep -Fq 'local backup_dir = data_dir .. "/backups"' || fail "backup_dir must be placed at data_dir/backups"
+printf '%s\n' "$body" | grep -Fq '_oc_as_openclaw' || fail "backup CLI calls must run as openclaw user to avoid root temp-dir errors"
+printf '%s\n' "$body" | grep -Fq 'TMPDIR=' || fail "backup CLI calls must export TMPDIR"
 printf '%s\n' "$body" | grep -Fq 'Content-Length' || fail "download must emit Content-Length header"
 chunk_b64=$(printf '%s\n' "$body" | sed -n 's/.*chunk_b64[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
 if [ -z "$chunk_b64" ] || [ "$chunk_b64" -gt 65536 ]; then
