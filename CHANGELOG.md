@@ -4,6 +4,35 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [2.3.1] - 2026-12-11
+
+基于 v2.3.0 的修复版本，OpenClaw 默认版本仍为 `2026.9.36`，Node.js 仍为 `24.22.2`。
+
+### 修复
+
+- **完整备份无法下载（[#111](https://github.com/10000ge10000/luci-app-openclaw/issues/111)、[#115](https://github.com/10000ge10000/luci-app-openclaw/issues/115)、[#116](https://github.com/10000ge10000/luci-app-openclaw/pull/116)）**：备份列表的「恢复 / 下载 / 删除」按钮缺少 `type="button"`，在 LuCI 表单里会被当成提交按钮，点击后页面刷新，正在进行的下载被中断。配置备份只有几 KB，通常赶在刷新前完成；完整备份几乎每次都失败。
+- **完整备份越做越大（[#116](https://github.com/10000ge10000/luci-app-openclaw/pull/116)）**：LuCI 把备份放在状态目录 `.openclaw/backups` 里，每次完整备份都会把之前的备份一起打包，体积成倍增长（实测 52KB → 104KB → 206KB），恢复时旧备份也会被写回。备份目录改为 `data/backups`，与升级前备份和终端菜单一致，旧目录里的备份会自动迁移过去。
+- **升级后完整备份报 `Unsafe fallback OpenClaw temp dir`（[#116](https://github.com/10000ge10000/luci-app-openclaw/pull/116)）**：LuCI 以 root 运行备份命令，会在 `data/.cache` 下留下 `openclaw-0` 目录；之后安装或升级运行环境时 `data` 被整体改为 openclaw 属主，root 再做完整备份就会失败。备份和校验改为以 openclaw 用户运行，并设置 `TMPDIR`。上传的备份和旧目录迁来的备份属于 root，校验前会一并改为 openclaw 属主，否则 `backup verify` 读不到。
+- **恢复完整备份后网关无法启动**：备份里只有 SQLite 主库文件，旧数据库停止时留下的 `-wal` / `-shm` 仍在目录里，SQLite 打开时把旧日志回放到恢复出的库上，报 `database disk image is malformed`，网关反复崩溃。恢复时会先删除这些文件再解压。
+- **大备份下载占用内存（[#116](https://github.com/10000ge10000/luci-app-openclaw/pull/116)）**：OpenWrt 23.05 之后的 LuCI 会把 Lua 接口的整个输出先缓存在内存里再发送。下载改为直接写出，并带上 `Content-Length`。
+- **旧版 LuCI 上上传较大备份失败（[#116](https://github.com/10000ge10000/luci-app-openclaw/pull/116)）**：上传分块为 256KB，Lua 版 LuCI 的表单上限是 100KB，改为 64KB。ucode 版 LuCI 的上限是 20MB，不受影响。
+- **状态页「运行时间」一直显示 `-`（[#117](https://github.com/10000ge10000/luci-app-openclaw/pull/117)）**：运行时间依赖 `stat` 命令，OpenWrt 默认的 BusyBox 不带它。现在直接读取 `/proc/uptime` 和 `/proc/<pid>/stat` 计算，`/etc/init.d/openclaw status_service` 同样改了。
+- **网关启动失败，退出码 127（[#114](https://github.com/10000ge10000/luci-app-openclaw/issues/114)）**：网关以 openclaw 用户运行。安装路径上任何一级目录不允许其他用户进入时（例如 `/opt` 或挂载点权限为 700），procd 无法启动 Node，只记下退出码 127，日志里没有原因。配置终端以 root 运行，所以仍显示「监听中」。现在启动前会为这类目录补上「其他用户可进入」权限（`o+x`，不能列目录），并以 openclaw 用户试运行一次 Node，失败时把原因写进系统日志。状态页遇到 127 会提示可能的原因。
+- **停止服务会误杀无关进程**：停止和重启时用 `pgrep -f "openclaw.*gateway.*run"` 查找网关，只要命令行里含这几个词就会被结束，例如正在执行 `logread | grep` 的终端，或者 LuCI 状态页轮询时的命令。现在逐个核对进程的启动参数，只结束真正的网关进程。LuCI 控制器和回滚脚本里的同类写法也一起改了。
+- **安装时 npm 缓存写满根分区**：npm 默认把缓存放在 `/root/.npm`，一次安装约 350MB，位于根分区。根分区小、安装路径在外接硬盘的设备会因此报 `ENOSPC`。缓存改放到安装路径所在分区，安装或升级结束后删除。
+- **批准设备配对成功时仍返回 `error_code`**：接口在成功时也带着 `APPROVAL_FAILED`，前端没有使用这个字段，不影响界面显示。
+
+### 验证情况
+
+- x86_64 Kwrt 25.12 测试机，从 v2.3.0 正式安装包和全新运行环境开始：复现了下载中断、备份体积翻倍、临时目录报错、恢复后 SQLite 损坏和退出码 127，修复后逐项复测通过。另外跑通了 5 个分块的上传、40MB 文件的流式下载，以及恢复完整备份后网关重新就绪。
+- [#108](https://github.com/10000ge10000/luci-app-openclaw/issues/108) 反馈的「新窗口打开控制台后待配对设备一直是 0」在这台测试机上没有复现：局域网 HTTP 访问时控制台能正常生成配对请求，LuCI 能列出并批准，批准后浏览器自动连上控制台。
+- **未验证**：没有在 LEDE 固件上验证 #114，127 的原因是按现象推断的，目前确认的只是目录权限这一种。npm 缓存位置的改动只做了单元测试，并确认 npm 读取到了新的缓存路径；测试机磁盘只有 1.6GB，装不下第二份运行环境，没有完整跑一次安装。没有在 Lua 版 LuCI（OpenWrt 22.03 及更早）上验证上传分块和下载回退。
+
+### 社区贡献与致谢
+
+- [@nuo12138](https://github.com/nuo12138)：提交 [#115](https://github.com/10000ge10000/luci-app-openclaw/issues/115)、[#116](https://github.com/10000ge10000/luci-app-openclaw/pull/116)、[#117](https://github.com/10000ge10000/luci-app-openclaw/pull/117)，找到了按钮提交、备份递归、root 临时目录和 `stat` 缺失四个问题并给出修复。PR 的提交按原作者合入，在此基础上补了备份属主和测试。还报告了 [#114](https://github.com/10000ge10000/luci-app-openclaw/issues/114)。
+- [@keyboydg](https://github.com/keyboydg)：在 [#111](https://github.com/10000ge10000/luci-app-openclaw/issues/111) 提出备份下载与恢复的需求，在 [#114](https://github.com/10000ge10000/luci-app-openclaw/issues/114) 建议在 LuCI 增加 doctor 入口。doctor 入口这次还没有做。
+
 ## [2.3.0] - 2026-11-02
 
 基于 v2.2.3。默认 OpenClaw 从 `2026.9.1` 升级到 `2026.9.36`，Node.js 从 22 升级到 24，模型配置菜单整体重写。
