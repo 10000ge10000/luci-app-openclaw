@@ -137,7 +137,8 @@
 				} else if (d.gateway_starting) {
 					gwEl.innerHTML = '<span class="oc-dot oc-dot-gray"></span>初始化中，通常 20~40 秒；首次安装或负载较高时会更久...';
 				} else if (d.gateway_failed) {
-					gwEl.innerHTML = '<span class="oc-dot oc-dot-red"></span>启动失败，退出码 ' + (d.gateway_exit_code || '-');
+					gwEl.innerHTML = '<span class="oc-dot oc-dot-red"></span>启动失败，退出码 ' + (d.gateway_exit_code || '-') +
+						(String(d.gateway_exit_code) === '127' ? '（openclaw 用户无法执行 Node，多为安装路径某级目录权限不足或分区以 noexec 挂载，详见 logread -e openclaw）' : '');
 				} else {
 					gwEl.innerHTML = '<span class="oc-dot oc-dot-red"></span>未监听';
 				}

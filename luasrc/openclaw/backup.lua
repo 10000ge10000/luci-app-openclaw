@@ -135,6 +135,27 @@ function M.validate_listing(names_text, verbose_text, strict)
 	}
 end
 
+-- 归档里要恢复的 SQLite 主库，返回相对状态目录的路径。
+-- 归档只带主库文件；目标目录残留的 -wal/-shm 属于被替换的旧库，必须在解压前删掉，
+-- 否则 SQLite 打开时把旧日志回放到恢复出的库上，报 database disk image is malformed。
+function M.sqlite_members(names_text, info)
+	local out = {}
+	if type(info) ~= "table" or not info.member then return out end
+	local prefix = info.member .. "/"
+	for _, raw in ipairs(split_lines(names_text)) do
+		local name = raw:gsub("/+$", "")
+		if starts_with(name, prefix) and (name:match("%.sqlite3?$") or name:match("%.db$")) then
+			local rel = name:sub(#prefix + 1)
+			local safe = rel ~= ""
+			for seg in rel:gmatch("[^/]+") do
+				if seg == ".." or seg == "." then safe = false end
+			end
+			if safe then out[#out + 1] = rel end
+		end
+	end
+	return out
+end
+
 local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 local function b64decode_lua(data)

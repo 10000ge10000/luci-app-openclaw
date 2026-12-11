@@ -90,6 +90,23 @@ assert_rejected(base_names, "-rw 0/0 1 d t r/manifest.json\n-rw 0/0 1 d t r/payl
 assert_rejected(base_names, "-rw 0/0 1 d t r/manifest.json\n-rw 0/0 1 d t r/payload/posix/opt/s/openclaw.json\ncrw 0/0 0 d t r/payload/posix/opt/s/link\n", true, "特殊文件", "char device")
 assert_rejected(base_names, "-rw 0/0 1 d t r/manifest.json\n", true, "无法校验", "verbose listing mismatch")
 
+-- ── 恢复前要清理的 SQLite 主库 ──
+local db_listing = table.concat({
+	"r/manifest.json",
+	"r/payload/posix/opt/s/openclaw.json",
+	"r/payload/posix/opt/s/state/",
+	"r/payload/posix/opt/s/state/openclaw.sqlite",
+	"r/payload/posix/opt/s/agents/main/agent/openclaw-agent.sqlite",
+	"r/payload/posix/opt/s/legacy.db",
+	"r/payload/posix/opt/s/notes.sqlite.txt",
+	"r/payload/posix/other/outside.sqlite",
+}, "\n")
+info = backup.validate_listing(db_listing, nil, false)
+local dbs = backup.sqlite_members(db_listing, info)
+assert_equal(table.concat(dbs, ","), "state/openclaw.sqlite,agents/main/agent/openclaw-agent.sqlite,legacy.db",
+	"sqlite_members lists only databases inside the restored state subtree")
+assert_equal(#backup.sqlite_members(db_listing, nil), 0, "sqlite_members needs validated info")
+
 -- ── base64 解码 (纯 Lua 回退路径与 nixio 结果一致) ──
 assert_equal(backup.b64decode("aGVsbG8="), "hello", "b64 one pad")
 assert_equal(backup.b64decode("aGk="), "hi", "b64 pad")

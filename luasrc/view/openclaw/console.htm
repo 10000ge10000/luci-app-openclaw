@@ -278,7 +278,9 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 						loading.innerHTML = '<div style="text-align:center;color:#666;">' +
 							'<div style="font-size:40px;margin-bottom:12px;">×</div>' +
 							'<div style="font-size:15px;margin-bottom:6px;">OpenClaw 网关启动失败</div>' +
-							'<div style="font-size:12px;color:#999;">退出码：' + (d.gateway_exit_code || '-') + '。请查看系统日志或安装日志。</div>' +
+							'<div style="font-size:12px;color:#999;">退出码：' + (d.gateway_exit_code || '-') + '。' +
+							(String(d.gateway_exit_code) === '127' ? 'openclaw 用户无法执行 Node，多为安装路径某级目录权限不足或分区以 noexec 挂载。' : '') +
+							'请查看系统日志 (logread -e openclaw) 或安装日志。</div>' +
 							'</div>';
 					} else if (d.gateway_starting) {
 						statusTextEl.innerHTML = '<span style="color:#9a6700;">⏳ 网关正在启动</span>';

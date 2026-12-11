@@ -88,4 +88,24 @@ case "$(check "$WORK/does-not-exist")" in
 	*) fail "missing npm must fail self-check" ;;
 esac
 
+# npm 缓存不得落在根分区的 $HOME/.npm；命令无论成败、函数内部即使直接 exit，结束后都要删掉缓存
+grep -q 'export npm_config_cache="${npm_config_cache:-$OC_NPM_CACHE}"' "$ENV_SCRIPT" \
+	|| fail "openclaw-env must move the npm cache off the root overlay"
+grep -q 'OC_NPM_CACHE="${OC_INSTALL_PATH}/.npm-cache"' "$ENV_SCRIPT" \
+	|| fail "npm cache must live on the install path's partition"
+sed -n '/^oc_run_with_npm_cache_cleanup()/,/^}/p' "$ENV_SCRIPT" > "$WORK/cache.sh"
+grep -q '^oc_run_with_npm_cache_cleanup()' "$WORK/cache.sh" || fail "openclaw-env must define oc_run_with_npm_cache_cleanup"
+for case_rc in 0 3; do
+	mkdir -p "$WORK/npmcache/_cacache"
+	rc=0
+	OC_NPM_CACHE="$WORK/npmcache" sh -c '. "$1"; work() { [ "$2" = 0 ] && return 0; exit "$2"; }; oc_run_with_npm_cache_cleanup work x "$2"' \
+		sh "$WORK/cache.sh" "$case_rc" || rc=$?
+	[ "$rc" = "$case_rc" ] || fail "wrapper must keep the exit code (want $case_rc, got $rc)"
+	[ ! -e "$WORK/npmcache" ] || fail "npm cache must be removed after the command (rc=$case_rc)"
+done
+# openclaw-env 依赖 set -e: 包装后中途失败的步骤仍要中止，不能继续往下执行
+out=$(OC_NPM_CACHE="$WORK/npmcache" sh -c 'set -e; . "$1"; work() { false; echo CONTINUED; }; oc_run_with_npm_cache_cleanup work' \
+	sh "$WORK/cache.sh" 2>&1) && fail "a failing step must make the wrapper fail"
+case "$out" in *CONTINUED*) fail "set -e must stay in effect inside the wrapper" ;; esac
+
 echo "ok"

@@ -338,6 +338,8 @@ echo "OpenClaw 未安装。请运行: openclaw-env setup"
 return 1
 fi
 
+	_oc_ensure_user_exec
+
 	# 同步 UCI 到 JSON
 	sync_uci_to_json
 
@@ -744,7 +746,7 @@ _ensure_port_free() {
 	fi
 	
 	# 端口被占用，尝试清理
-	for occ_pid in $(pgrep -f "openclaw-gateway" 2>/dev/null); do
+	for occ_pid in $(_oc_gateway_pids); do
 		kill "$occ_pid" 2>/dev/null
 	done
 	
@@ -854,6 +856,64 @@ procd_set_param pidfile /var/run/openclaw-pty.pid
 procd_close_instance
 }
 
+# pgrep -f 只做子串匹配，"openclaw.*gateway.*run" 会命中命令行恰好含这些词的无关进程
+# (管理员的 logread | grep、LuCI 状态轮询里的 sh -c ... gateway.running)。这里再核对 argv:
+# 只认 openclaw-gateway 子进程标题，或 argv0 为 node 且带 "gateway run" 的主进程。
+_oc_gateway_pids() {
+	local _pid _cmd
+	for _pid in $(pgrep -f "openclaw" 2>/dev/null); do
+		[ "$_pid" = "$$" ] && continue
+		_cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null) || continue
+		case "$_cmd" in
+			"openclaw-gateway"|"openclaw-gateway "*) echo "$_pid" ;;
+			*" gateway run"*)
+				case "${_cmd%% *}" in
+					*/node|node) echo "$_pid" ;;
+				esac
+				;;
+		esac
+	done
+}
+
+_oc_path_ancestors() {
+	local _p="$1"
+	while [ -n "$_p" ] && [ "$_p" != "/" ]; do
+		echo "$_p"
+		_p="${_p%/*}"
+	done
+}
+
+# procd 以 openclaw 用户 exec Node。安装路径上任何一级目录不允许其他用户进入时 exec 失败，
+# procd 只记下退出码 127，日志里没有原因 (#114)。启动前为这些目录补上 o+x
+# (只能进入、不能列目录)，再以 openclaw 用户实测一次，失败就把原因写进日志。
+_oc_ensure_user_exec() {
+	local _d _owner _mode _out _rc _pidf
+	id -u openclaw >/dev/null 2>&1 || return 0
+	for _d in $( { _oc_path_ancestors "${NODE_BASE}/bin"; _oc_path_ancestors "$OC_GLOBAL"; _oc_path_ancestors "$OC_DATA"; } | sort -u); do
+		[ -d "$_d" ] || continue
+		set -- $(ls -ld "$_d" 2>/dev/null)
+		_mode="$1"
+		_owner="$3"
+		[ "$_owner" = "openclaw" ] && continue
+		case "$_mode" in
+			?????????x|?????????t) ;;
+			*)
+				chmod o+x "$_d" 2>/dev/null &&
+					logger -t openclaw "已为 $_d 补上其他用户的进入权限 (o+x)，否则 openclaw 用户无法启动 Node"
+				;;
+		esac
+	done
+	_pidf="/tmp/openclaw-exec-probe-$$.pid"
+	_out=$(start-stop-daemon -S -m -p "$_pidf" -c openclaw:openclaw -x "$NODE_BIN" -- --version 2>&1)
+	_rc=$?
+	rm -f "$_pidf"
+	if [ "$_rc" -ne 0 ]; then
+		logger -t openclaw "openclaw 用户无法执行 $NODE_BIN (退出码 $_rc): $_out。请检查安装路径各级目录的权限，以及所在分区是否以 noexec 挂载"
+		echo "openclaw 用户无法执行 $NODE_BIN (退出码 $_rc)，详见 logread -e openclaw"
+	fi
+	return 0
+}
+
 # BusyBox pgrep 没有 -u (1.37 实测)，服务用户的进程按 /proc 属主枚举
 _oc_user_pids() {
 	ls -ld /proc/[0-9]* 2>/dev/null | awk '$3 == "openclaw" { p = $NF; sub(".*/", "", p); print p }'
@@ -885,8 +945,7 @@ port=$(uci -q get openclaw.main.port || echo "18789")
 # v2026.3.14 优化: 快速终止进程树，减少等待时间
 # 1) 先获取所有相关 PID
 local gw_pids=""
-gw_pids=$(pgrep -f "openclaw-gateway" 2>/dev/null)
-gw_pids="$gw_pids $(pgrep -f "openclaw.*gateway.*run" 2>/dev/null)"
+gw_pids=$(_oc_gateway_pids)
 
 # 2) 同时发送 SIGTERM 给所有进程
 for pid in $gw_pids; do
@@ -997,7 +1056,7 @@ fi
 [ -n "$gw_pid" ] && kill -0 "$gw_pid" 2>/dev/null && kill "$gw_pid" 2>/dev/null
 
 # 4) 兜底: kill 所有残留进程
-for pid in $(pgrep -f "openclaw-gateway" 2>/dev/null) $(pgrep -f "openclaw.*gateway.*run" 2>/dev/null); do
+for pid in $(_oc_gateway_pids); do
 	kill "$pid" 2>/dev/null
 done
 
@@ -1085,11 +1144,10 @@ local rss
 rss=$(awk '/VmRSS/{print $2}' /proc/$pid/status 2>/dev/null)
 [ -n "$rss" ] && echo "内存:     ${rss} kB"
 # Uptime
-local start_time now_time
-start_time=$(stat -c %Y /proc/$pid 2>/dev/null || echo "0")
-now_time=$(date +%s)
-if [ "$start_time" -gt 0 ]; then
-local uptime=$((now_time - start_time))
+# BusyBox 默认不带 stat，按 /proc/<pid>/stat 第 22 字段 (启动时的 jiffies) 计算
+local uptime
+uptime=$(awk -v up="$(cut -d' ' -f1 /proc/uptime)" '{ sub(/.*\) /, ""); printf "%d", up - $20 / 100 }' "/proc/$pid/stat" 2>/dev/null)
+if [ -n "$uptime" ] && [ "$uptime" -ge 0 ] 2>/dev/null; then
 local hours=$((uptime / 3600))
 local mins=$(( (uptime % 3600) / 60 ))
 echo "运行时间: ${hours}小时 ${mins}分钟"

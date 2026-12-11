@@ -452,6 +452,42 @@ local function gateway_graceful_stop_cmd()
 	return "if [ -x " .. shellquote(oc_cli) .. " ]; then " .. shellquote(oc_cli) .. " gateway stop >/dev/null 2>&1 || true; fi"
 end
 
+-- 按 argv 找服务进程。pgrep -f 是子串匹配，sys.exec 自己的 sh -c 命令行就含 "openclaw-gateway"，
+-- 会把调用者和任何恰好含该词的进程一起杀掉。
+local function oc_service_pids(include_pty)
+	local pids = {}
+	local iter = nixio.fs.dir("/proc")
+	if not iter then return pids end
+	for name in iter do
+		if name:match("^%d+$") then
+			local f = io.open("/proc/" .. name .. "/cmdline", "rb")
+			local raw = f and f:read(4096) or ""
+			if f then f:close() end
+			local argv = {}
+			for a in raw:gmatch("[^%z]+") do argv[#argv + 1] = a end
+			local a0 = argv[1] or ""
+			local is_node = a0 == "node" or a0:match("/node$") ~= nil
+			local hit = a0:match("^openclaw%-gateway%s*$") ~= nil
+			if not hit and is_node then
+				for i = 2, #argv - 1 do
+					if argv[i] == "gateway" and argv[i + 1] == "run" then hit = true break end
+				end
+				if include_pty and (argv[2] or ""):match("/web%-pty%.js$") then hit = true end
+			end
+			if hit then pids[#pids + 1] = name end
+		end
+	end
+	return pids
+end
+
+local function kill_oc_service_pids(signal, include_pty)
+	local sys = require "luci.sys"
+	local pids = oc_service_pids(include_pty)
+	if #pids > 0 then
+		sys.exec("kill -" .. signal .. " " .. table.concat(pids, " ") .. " >/dev/null 2>&1 || true")
+	end
+end
+
 local function ensure_port_free(port)
 	local sys = require "luci.sys"
 	if not port or port == "" then return end
@@ -490,11 +526,11 @@ local function ensure_port_free(port)
 			end
 		else
 			-- 未能解析 PID，则尝试批量杀死关键进程名
-			sys.exec("pgrep -f openclaw-gateway 2>/dev/null | xargs -r kill -TERM 2>/dev/null || true")
+			kill_oc_service_pids("TERM")
 			os.execute("sleep 1")
 			local still3 = sys.exec(check_cmd) or ""
 			if still3:match("%S") then
-				sys.exec("pgrep -f openclaw-gateway 2>/dev/null | xargs -r kill -9 2>/dev/null || true")
+				kill_oc_service_pids("KILL")
 			end
 		end
 	end
@@ -1052,7 +1088,7 @@ function action_uninstall()
 	-- 3. 终极无感化清理僵尸进程
 	sys.exec("for p in " .. port .. " " .. pty_port .. "; do pid=$(netstat -tulnp 2>/dev/null | grep \":$p \" | awk '{print $7}' | cut -d'/' -f1); [ -n \"$pid\" ] && kill -9 \"$pid\" 2>/dev/null; done")
 	sys.exec("ss -tulnp 2>/dev/null | awk '/:" .. port .. " |:" .. pty_port .. " /{print $NF}' | awk -F',' '{print $2}' | awk -F'=' '{print $2}' | xargs -r kill -9 2>/dev/null")
-	sys.exec("pgrep -f 'openclaw-gateway|web-pty.js' 2>/dev/null | xargs -r kill -9 2>/dev/null")
+	kill_oc_service_pids("KILL", true)
 	-- BusyBox pgrep 没有 -u，按 /proc 属主枚举服务用户的进程
 	sys.exec("ls -ld /proc/[0-9]* 2>/dev/null | awk '$3 == \"openclaw\" { p = $NF; sub(\".*/\", \"\", p); print p }' | xargs -r kill -9 2>/dev/null")
 
@@ -1324,14 +1360,15 @@ function action_backup()
 			"mkdir -p %s %s %s 2>/dev/null; " ..
 			"if id openclaw >/dev/null 2>&1; then " ..
 			"chown openclaw:openclaw %s %s %s %s 2>/dev/null || true; " ..
-			"chown -R openclaw:openclaw %s %s 2>/dev/null || true; " ..
+			-- 备份目录要递归改属主: 上传的和旧目录迁来的备份属 root (600)，verify 以 openclaw 运行会读不到
+			"chown -R openclaw:openclaw %s %s %s 2>/dev/null || true; " ..
 			"[ -d %s ] && chown -R openclaw:openclaw %s 2>/dev/null || true; " ..
 			"chmod 700 %s 2>/dev/null || true; " ..
 			"chmod 755 %s %s 2>/dev/null || true; " ..
 			"fi; ",
 			shellquote(backup_dir), shellquote(tmp_dir), shellquote(cache_dir),
 			shellquote(data_dir), shellquote(backup_dir), shellquote(tmp_dir), shellquote(cache_dir),
-			shellquote(tmp_dir), shellquote(cache_dir),
+			shellquote(backup_dir), shellquote(tmp_dir), shellquote(cache_dir),
 			shellquote(state_db_dir), shellquote(state_db_dir),
 			shellquote(backup_dir),
 			shellquote(tmp_dir), shellquote(cache_dir)
@@ -1520,7 +1557,15 @@ function action_backup()
 		-- 等待端口释放
 		sys.exec("sleep 2")
 
-		-- 5) 只解压备份中的状态目录子树，写入当前状态目录
+		-- 5) 删掉将被替换的 SQLite 库残留的 -wal/-shm/-journal，否则旧日志会回放到恢复出的库上
+		for _, rel in ipairs(oc_backup.sqlite_members(names_text, info)) do
+			local target = oc_data_dir .. "/" .. rel
+			for _, suffix in ipairs({ "-wal", "-shm", "-journal" }) do
+				os.remove(target .. suffix)
+			end
+		end
+
+		-- 6) 只解压备份中的状态目录子树，写入当前状态目录
 		--    (兼容从其它安装路径迁移，且归档中的其它路径不会被写到磁盘)
 		sys.exec("mkdir -p " .. shellquote(oc_data_dir))
 		local extract_out = sys.exec(string.format(
@@ -1530,10 +1575,10 @@ function action_backup()
 		local extract_rc = tonumber(extract_out:match("__EXIT:(%d+)__") or "1")
 		extract_out = extract_out:gsub("%s*__EXIT:%d+__%s*$", "")
 
-		-- 6) 修复权限
+		-- 7) 修复权限
 		fix_openclaw_state_permissions(install_path .. "/data")
 
-		-- 7) 重启服务
+		-- 8) 重启服务
 		sys.exec("/etc/init.d/openclaw start >/dev/null 2>&1 &")
 
 		if extract_rc ~= 0 then
@@ -2813,7 +2858,7 @@ function action_devices_approve()
 	end
 	http.write_json({
 		status = status,
-		error_code = status == "ok" and nil or (aggregate_error_code or "APPROVAL_FAILED"),
+		error_code = status ~= "ok" and (aggregate_error_code or "APPROVAL_FAILED") or nil,
 		success_count = success_count,
 		fail_count = fail_count,
 		unconfirmed_count = unconfirmed_count,

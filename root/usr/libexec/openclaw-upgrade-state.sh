@@ -1173,8 +1173,13 @@ do_rollback_explicit() {
 	# 不能用 pgrep -f "openclaw": 本脚本和调用方的路径都含 openclaw，
 	# BusyBox pgrep 不排除祖先进程，会在服务已停时把回滚自身杀掉。
 	# BusyBox pgrep 也没有 -u (1.37 实测报错后返回空)，服务用户的进程按 /proc 属主枚举。
+	# pgrep -f 是子串匹配，只收 argv0 恰为 openclaw-gateway 的进程，避免误杀含该词的命令行。
 	for p in $(ls -ld /proc/[0-9]* 2>/dev/null | awk '$3 == "openclaw" { p = $NF; sub(".*/", "", p); print p }') \
-		$(pgrep -f "openclaw-gateway" 2>/dev/null); do
+		$(for q in $(pgrep -f "openclaw-gateway" 2>/dev/null); do
+			case "$(tr '\0' ' ' < "/proc/$q/cmdline" 2>/dev/null)" in
+				(openclaw-gateway|"openclaw-gateway "*) echo "$q" ;;
+			esac
+		done); do
 		[ "$p" = "$$" ] || kill "$p" 2>/dev/null || true
 	done
 	sleep 1

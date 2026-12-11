@@ -107,6 +107,23 @@ NODE_BIN="${NODE_BASE}/bin/node"
 NPM_BIN="${NODE_BASE}/bin/npm"
 PNPM_BIN="${OC_GLOBAL}/bin/pnpm"
 
+# npm 默认把缓存写到 $HOME/.npm，root 即根分区 overlay 上的 /root/.npm，一次安装约 350MB。
+# 根分区小、/opt 在外置盘的设备会因此 ENOSPC。缓存改放在安装目录所在分区，命令结束后删除。
+OC_NPM_CACHE="${OC_INSTALL_PATH}/.npm-cache"
+export npm_config_cache="${npm_config_cache:-$OC_NPM_CACHE}"
+
+# 子 shell 里执行，函数内部各自的 trap/exit 不受影响，结束后统一清掉 npm 缓存。
+# 不能写成 ( "$@" ) || rc=$?: 处在 || 左侧的子 shell 会忽略 set -e，安装步骤失败后不再中止。
+oc_run_with_npm_cache_cleanup() {
+	local rc
+	set +e
+	( set -e; "$@" )
+	rc=$?
+	set -e
+	rm -rf "$OC_NPM_CACHE" 2>/dev/null || true
+	exit "$rc"
+}
+
 # Node.js 官方镜像 + musl 非官方构建与自托管兜底
 NODE_MIRROR="${NODE_MIRROR:-https://nodejs.org/dist}"
 NODE_MIRROR_CN="https://npmmirror.com/mirrors/node"
@@ -2085,16 +2102,16 @@ do_setup_offline() {
 # ── 主入口 ──
 case "${1:-}" in
 	setup)
-		do_setup
+		oc_run_with_npm_cache_cleanup do_setup
 		;;
 	setup-offline)
-		do_setup_offline "$@"
+		oc_run_with_npm_cache_cleanup do_setup_offline "$@"
 		;;
 	check)
 		do_check
 		;;
 	upgrade)
-		do_upgrade
+		oc_run_with_npm_cache_cleanup do_upgrade
 		;;
 	node)
 		download_node "$NODE_VERSION" || exit 1

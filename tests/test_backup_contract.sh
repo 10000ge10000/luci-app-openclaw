@@ -63,6 +63,13 @@ if [ -z "$chunk_b64" ] || [ "$chunk_b64" -gt 65536 ]; then
 	fail "upload chunk_b64 must stay <= 65536 to fit LuCI HTTP_MAX_CONTENT (100KB)"
 fi
 
+# 完整恢复: 解压前必须删掉被替换库的 -wal/-shm，否则旧日志回放导致 database disk image is malformed
+wal_line=$(printf '%s\n' "$body" | grep -n 'oc_backup.sqlite_members(names_text, info)' | head -n 1 | cut -d: -f1)
+extract_line=$(printf '%s\n' "$body" | grep -n -- '--strip-components=%d' | head -n 1 | cut -d: -f1)
+[ -n "$wal_line" ] && [ -n "$extract_line" ] && [ "$wal_line" -lt "$extract_line" ] \
+	|| fail "restore must drop stale SQLite -wal/-shm before extracting the archive"
+printf '%s\n' "$body" | grep -Fq '"-wal", "-shm", "-journal"' || fail "restore must remove -wal, -shm and -journal"
+
 # 前端入口
 grep -Fq 'function ocDownloadBackup(' "$BASIC" || fail "backup dialog must offer download"
 grep -Fq 'function ocUploadBackup(' "$BASIC" || fail "backup dialog must offer upload"
