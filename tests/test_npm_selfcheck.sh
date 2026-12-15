@@ -108,4 +108,39 @@ out=$(OC_NPM_CACHE="$WORK/npmcache" sh -c 'set -e; . "$1"; work() { false; echo 
 	sh "$WORK/cache.sh" 2>&1) && fail "a failing step must make the wrapper fail"
 case "$out" in *CONTINUED*) fail "set -e must stay in effect inside the wrapper" ;; esac
 
+# 「检测升级」查询 dist-tags 时 npm 会把 openclaw 包元数据 (约 28MB) 写进缓存：
+# 必须用一次性缓存目录并删掉，同时不能动安装/升级正在用的 $OC_NPM_CACHE
+sed -n '/^fetch_upstream_disttags()/,/^}/p' "$ENV_SCRIPT" > "$WORK/tags.sh"
+grep -q '^fetch_upstream_disttags()' "$WORK/tags.sh" || fail "openclaw-env must define fetch_upstream_disttags"
+cat > "$WORK/fake-npm" <<'NPM'
+#!/bin/sh
+[ -n "$npm_config_cache" ] || exit 9
+mkdir -p "$npm_config_cache/_cacache" && echo blob > "$npm_config_cache/_cacache/packument"
+echo "$npm_config_cache" > "$FAKE_NPM_SEEN"
+[ "${FAKE_NPM_FAIL:-0}" = 1 ] && exit 1
+echo '{"latest":"2026.10.1"}'
+NPM
+chmod +x "$WORK/fake-npm"
+for fake_fail in 0 1; do
+	mkdir -p "$WORK/shared/_cacache"; echo keep > "$WORK/shared/_cacache/in-use"
+	rc=0
+	out=$(OC_NPM_CACHE="$WORK/shared" npm_config_cache="$WORK/shared" NPM_BIN="$WORK/fake-npm" FAKE_NPM_SEEN="$WORK/seen" FAKE_NPM_FAIL=$fake_fail \
+		sh -c 'set -e; . "$1"; fetch_upstream_disttags; printf "%s" "$OC_UPSTREAM_TAGS_JSON"' sh "$WORK/tags.sh") || rc=$?
+	seen=$(cat "$WORK/seen")
+	[ "$seen" != "$WORK/shared" ] || fail "dist-tags query must not use the shared install cache"
+	[ ! -e "$seen" ] || fail "dist-tags query must remove its temporary cache (fail=$fake_fail)"
+	[ -f "$WORK/shared/_cacache/in-use" ] || fail "dist-tags query must not delete the shared install cache"
+	if [ "$fake_fail" = 0 ]; then
+		[ "$rc" = 0 ] && [ "$out" = '{"latest":"2026.10.1"}' ] || fail "dist-tags query should return the tags (rc=$rc out=$out)"
+	else
+		[ "$rc" != 0 ] || fail "failed npm view must make fetch_upstream_disttags fail"
+	fi
+	rm -rf "$WORK/shared" "$WORK/seen"
+done
+
+# 升级插件时清理 2.3.1 遗留的缓存，但安装/升级任务在跑时不能删
+UCI_DEFAULTS="$(dirname "$ENV_SCRIPT")/../../etc/uci-defaults/99-openclaw"
+grep -q 'rm -rf "$OC_INSTALL_PATH/.npm-cache"' "$UCI_DEFAULTS" || fail "uci-defaults must clean the leftover npm cache"
+grep -q 'kill -0 "$_oc_setup_pid"' "$UCI_DEFAULTS" || fail "leftover cache cleanup must skip a running setup/upgrade"
+
 echo "ok"

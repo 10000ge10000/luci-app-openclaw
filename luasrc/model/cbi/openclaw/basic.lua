@@ -29,6 +29,9 @@ act.cfgvalue = function(self, section)
 	local plugin_upgrade_url = luci.dispatcher.build_url("admin", "services", "openclaw", "plugin_upgrade")
 	local plugin_upgrade_log_url = luci.dispatcher.build_url("admin", "services", "openclaw", "plugin_upgrade_log")
 	local check_system_url = luci.dispatcher.build_url("admin", "services", "openclaw", "check_system")
+	local doctor_url = luci.dispatcher.build_url("admin", "services", "openclaw", "doctor")
+	local doctor_result_url = luci.dispatcher.build_url("admin", "services", "openclaw", "doctor_result")
+	local status_api_url = luci.dispatcher.build_url("admin", "services", "openclaw", "status_api")
 	-- CSRF token: 会改状态或返回凭据的端点已改为 post()，
 	-- LuCI 的 test_post_security() 要求表单里带上与会话匹配的 token。
 	local csrf_token = luci.dispatcher.context.authtoken or ""
@@ -44,10 +47,21 @@ act.cfgvalue = function(self, section)
 	html[#html+1] = '<button class="btn cbi-button cbi-button-action" type="button" onclick="ocServiceCtl(\'stop\')">⏹️ 停止服务</button>'
 	html[#html+1] = '<span style="position:relative;display:inline-block;" id="btn-check-update-wrap"><button class="btn cbi-button cbi-button-action" type="button" onclick="ocCheckUpdate()" id="btn-check-update">🔍 检测升级</button><span id="update-dot" style="display:none;position:absolute;top:-2px;right:-2px;width:10px;height:10px;background:#e36209;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px #e36209;"></span></span>'
 	html[#html+1] = '<button class="btn cbi-button cbi-button-action" type="button" onclick="ocBackupRestore()" id="btn-backup" title="备份或恢复 OpenClaw 配置">💾 备份/恢复</button>'
+	html[#html+1] = '<button class="btn cbi-button cbi-button-action" type="button" onclick="ocDoctorRun()" id="btn-doctor" title="以 openclaw 用户运行 openclaw doctor --lint (只读，不修改配置)">🩺 诊断</button>'
 	html[#html+1] = '<button class="btn cbi-button cbi-button-remove" type="button" onclick="ocUninstall()" id="btn-uninstall" title="删除 Node.js、OpenClaw 运行环境及相关数据">🗑️ 卸载环境</button>'
 	html[#html+1] = '</div>'
 	html[#html+1] = '<div id="action-result" style="margin-top:8px;"></div>'
 	html[#html+1] = '<div id="oc-update-action" style="margin-top:8px;display:none;"></div>'
+	-- 诊断结果面板 (#114)
+	html[#html+1] = '<div id="oc-doctor-panel" style="display:none;margin-top:12px;padding:12px 14px;border:1px solid #d0d7de;border-radius:8px;background:#f6f8fa;font-size:13px;line-height:1.6;">'
+	html[#html+1] = '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">'
+	html[#html+1] = '<strong>🩺 诊断结果 <span style="font-weight:normal;font-size:12px;color:#666;">(openclaw doctor --lint，只读)</span></strong>'
+	html[#html+1] = '<span style="display:flex;gap:8px;"><button class="btn cbi-button cbi-button-action" type="button" onclick="ocDoctorRun()" id="btn-doctor-rerun" style="font-size:12px;">重新诊断</button>'
+	html[#html+1] = '<button class="btn cbi-button cbi-button-negative" type="button" onclick="ocDoctorFix()" id="btn-doctor-fix" style="font-size:12px;" title="重启服务，并以 openclaw 用户执行 doctor --fix">🛠️ 修复 (doctor --fix)</button></span>'
+	html[#html+1] = '</div>'
+	html[#html+1] = '<div id="oc-doctor-status" style="color:#666;"></div>'
+	html[#html+1] = '<div id="oc-doctor-findings" style="margin-top:8px;"></div>'
+	html[#html+1] = '</div>'
 
 	-- 版本选择对话框 (默认隐藏) - 支持自定义安装路径
 	html[#html+1] = '<div id="oc-setup-dialog" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:10000;align-items:center;justify-content:center;">'
@@ -358,6 +372,59 @@ act.cfgvalue = function(self, section)
 	html[#html+1] = '}'
 
 	-- 普通服务操作 (restart/stop)
+	-- 诊断 (#114)：只读 lint 结果轮询；修复会重启服务，等网关恢复后自动再诊断一次
+	html[#html+1] = 'var _ocDoctorTimer=null;'
+	html[#html+1] = 'function ocDoctorSetBusy(busy){["btn-doctor","btn-doctor-rerun","btn-doctor-fix"].forEach(function(id){var b=document.getElementById(id);if(b)b.disabled=busy;});}'
+	html[#html+1] = 'function ocDoctorStatus(html){document.getElementById("oc-doctor-panel").style.display="block";document.getElementById("oc-doctor-status").innerHTML=html;}'
+	html[#html+1] = 'function ocDoctorRender(r){'
+	html[#html+1] = 'var box=document.getElementById("oc-doctor-findings");var list=Array.isArray(r.findings)?r.findings:[];'
+	html[#html+1] = 'var colors={error:"#cf222e",warning:"#9a6700",info:"#0969da"};var labels={error:"错误",warning:"警告",info:"提示"};'
+	html[#html+1] = 'if(list.length===0){box.innerHTML="";ocDoctorStatus("<span style=\\"color:#1a7f37\\">✅ 未发现问题 (检查 "+(r.checks_run||0)+" 项)</span>");return;}'
+	html[#html+1] = 'ocDoctorStatus((r.ok?"✅ ":"⚠️ ")+"检查 "+(r.checks_run||0)+" 项，发现 "+list.length+" 条"+(r.truncated?" (仅显示前 "+list.length+" 条)":"")+"。修复前请先看清每一条；有些只是安全提醒，不需要修复。");'
+	html[#html+1] = 'box.innerHTML=list.map(function(f){var c=colors[f.severity]||"#555";'
+	html[#html+1] = 'return "<div style=\\"margin:6px 0;padding:8px 10px;background:#fff;border:1px solid #e1e4e8;border-left:4px solid "+c+";border-radius:6px;\\">"+'
+	html[#html+1] = '"<div><span style=\\"color:"+c+";font-weight:600;\\">"+(labels[f.severity]||ocEscapeHtml(f.severity))+"</span> <code style=\\"font-size:11px;color:#666;\\">"+ocEscapeHtml(f.check_id)+"</code></div>"+'
+	html[#html+1] = '"<div style=\\"margin-top:2px;\\">"+ocEscapeHtml(f.message)+"</div>"+'
+	html[#html+1] = '(f.fix_hint?"<pre style=\\"margin:6px 0 0;white-space:pre-wrap;word-break:break-all;font-size:12px;color:#57606a;background:#f6f8fa;padding:6px 8px;border-radius:4px;\\">"+ocEscapeHtml(f.fix_hint)+"</pre>":"")+"</div>";}).join("");'
+	html[#html+1] = '}'
+	html[#html+1] = 'function ocDoctorPoll(){'
+	html[#html+1] = '(new XHR()).get("' .. doctor_result_url .. '",null,function(x){'
+	html[#html+1] = 'var r;try{r=JSON.parse(x.responseText);}catch(e){r=null;}'
+	html[#html+1] = 'if(r&&r.state==="running"){_ocDoctorTimer=setTimeout(ocDoctorPoll,3000);return;}'
+	html[#html+1] = 'ocDoctorSetBusy(false);'
+	html[#html+1] = 'if(r&&r.state==="done"){ocDoctorRender(r);return;}'
+	html[#html+1] = 'document.getElementById("oc-doctor-findings").innerHTML="";'
+	html[#html+1] = 'ocDoctorStatus("<span style=\\"color:#cf222e\\">❌ "+ocEscapeHtml((r&&r.message)||"诊断失败，没有拿到结果")+"</span>");'
+	html[#html+1] = '});}'
+	html[#html+1] = 'function ocDoctorRun(){'
+	html[#html+1] = 'if(_ocDoctorTimer){clearTimeout(_ocDoctorTimer);_ocDoctorTimer=null;}'
+	html[#html+1] = 'ocDoctorSetBusy(true);document.getElementById("oc-doctor-findings").innerHTML="";'
+	html[#html+1] = 'ocDoctorStatus("⏳ 正在诊断，通常需要 15~60 秒...");'
+	html[#html+1] = '(new XHR()).post("' .. doctor_url .. '",{token:ocCsrfToken,mode:"lint"},function(x){'
+	html[#html+1] = 'var r=ocAcceptedResponse(x);'
+	html[#html+1] = 'if(!r.ok){ocDoctorSetBusy(false);ocDoctorStatus("<span style=\\"color:#cf222e\\">❌ "+ocEscapeHtml(r.message)+"</span>");return;}'
+	html[#html+1] = '_ocDoctorTimer=setTimeout(ocDoctorPoll,3000);'
+	html[#html+1] = '});}'
+	html[#html+1] = 'function ocDoctorWaitGateway(left,sawDown){'
+	html[#html+1] = 'if(left<=0){ocDoctorSetBusy(false);ocDoctorStatus("<span style=\\"color:#cf222e\\">❌ 等待网关恢复超时，请查看系统日志 (logread -e openclaw)。</span>");return;}'
+	html[#html+1] = '(new XHR()).get("' .. status_api_url .. '",null,function(x){'
+	html[#html+1] = 'var d;try{d=JSON.parse(x.responseText);}catch(e){d=null;}'
+	html[#html+1] = 'if(d&&d.gateway_running&&(sawDown||left<=40)){ocDoctorStatus("⏳ 网关已恢复，正在重新诊断，修复效果以诊断结果为准...");setTimeout(ocDoctorRun,1500);return;}'
+	html[#html+1] = 'if(d&&d.gateway_failed){ocDoctorSetBusy(false);ocDoctorStatus("<span style=\\"color:#cf222e\\">❌ 修复后网关启动失败 (退出码 "+ocEscapeHtml(d.gateway_exit_code||"-")+")，请查看系统日志 (logread -e openclaw)。</span>");return;}'
+	html[#html+1] = 'var down=sawDown||!!(d&&!d.gateway_running);_ocDoctorTimer=setTimeout(function(){ocDoctorWaitGateway(left-1,down);},5000);'
+	html[#html+1] = '});}'
+	html[#html+1] = 'function ocDoctorFix(){'
+	html[#html+1] = 'if(!confirm("修复会重启 OpenClaw 服务，并以 openclaw 用户执行 openclaw doctor --fix。\\n\\ndoctor --fix 会按官方建议改写 openclaw.json，可能删除无效或过时的配置项；重启期间机器人和控制台会中断 1~3 分钟。\\n\\n建议先用「💾 备份/恢复」做一次备份。确定继续吗？"))return;'
+	html[#html+1] = 'if(_ocDoctorTimer){clearTimeout(_ocDoctorTimer);_ocDoctorTimer=null;}'
+	html[#html+1] = 'ocDoctorSetBusy(true);document.getElementById("oc-doctor-findings").innerHTML="";'
+	html[#html+1] = 'ocDoctorStatus("⏳ 正在提交修复请求...");'
+	html[#html+1] = '(new XHR()).post("' .. doctor_url .. '",{token:ocCsrfToken,mode:"fix"},function(x){'
+	html[#html+1] = 'var r=ocAcceptedResponse(x);'
+	html[#html+1] = 'if(!r.ok){ocDoctorSetBusy(false);ocDoctorStatus("<span style=\\"color:#cf222e\\">❌ "+ocEscapeHtml(r.message)+"</span>");return;}'
+	html[#html+1] = 'ocDoctorStatus("⏳ "+ocEscapeHtml(r.data.message||"服务正在重启并执行 doctor --fix")+" 页面会在网关恢复后自动重新诊断。");'
+	html[#html+1] = '_ocDoctorTimer=setTimeout(function(){ocDoctorWaitGateway(48,false);},8000);'
+	html[#html+1] = '});}'
+
 	html[#html+1] = 'function ocServiceCtl(action){'
 	html[#html+1] = 'var el=document.getElementById("action-result");'
 	html[#html+1] = 'el.innerHTML="<span style=\\"color:#999\\">⏳ 正在执行...</span>";'

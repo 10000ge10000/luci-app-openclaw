@@ -36,7 +36,7 @@ done
 # 必须用 post() 注册的端点: 会改状态或返回凭据
 MUST_POST="service_ctl uninstall plugin_upgrade backup get_token
 wechat_install wechat_login wechat_logout wechat_uninstall wechat_upgrade_plugin
-devices_approve"
+devices_approve doctor"
 
 for ep in $MUST_POST; do
 	line=$(grep -F "\"openclaw\", \"$ep\"}" "$CONTROLLER" | head -1)

@@ -98,6 +98,13 @@ if [ -z "$CURRENT_PTY_TOKEN" ]; then
 	uci commit openclaw
 fi
 
+# ── v2.3.2: 清理 2.3.1「检测升级」遗留的 npm 包元数据缓存 (每份约 28MB) ──
+# 安装/升级进行中时缓存仍在使用，跳过
+_oc_setup_pid=$(cat /tmp/openclaw-setup.pid 2>/dev/null)
+if [ -d "$OC_INSTALL_PATH/.npm-cache" ] && ! { [ -n "$_oc_setup_pid" ] && kill -0 "$_oc_setup_pid" 2>/dev/null; }; then
+	rm -rf "$OC_INSTALL_PATH/.npm-cache" "$OC_INSTALL_PATH"/.npm-cache-view.* 2>/dev/null
+fi
+
 # 启用服务自启动 (创建 /etc/rc.d/S99openclaw 符号链接)
 # 这一步确保安装/升级后服务能随系统启动
 # 注意: 仅当 UCI 中 enabled='1' 或尚未设置 enabled 时才启用

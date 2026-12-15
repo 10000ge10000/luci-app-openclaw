@@ -478,8 +478,12 @@ OC_UPSTREAM_TAGS_JSON=""
 fetch_upstream_disttags() {
 	OC_UPSTREAM_TAGS_JSON=""
 	[ -x "$NPM_BIN" ] || return 1
-	local out
-	out=$("$NPM_BIN" view openclaw dist-tags --json --fetch-timeout=20000 --fetch-retries=1 2>/dev/null) || return 1
+	# npm view 会把 openclaw 的完整包元数据 (约 28MB) 写进缓存，「检测升级」每次都会走到这里。
+	# 用一次性缓存目录并立即删除；不能清 $OC_NPM_CACHE，安装/升级可能正在用它。
+	local out rc=0 view_cache="${OC_NPM_CACHE:-/tmp/openclaw-npm-cache}-view.$$"
+	out=$(npm_config_cache="$view_cache" "$NPM_BIN" view openclaw dist-tags --json --fetch-timeout=20000 --fetch-retries=1 2>/dev/null) || rc=$?
+	rm -rf "$view_cache" 2>/dev/null || true
+	[ "$rc" -eq 0 ] || return 1
 	case "$out" in
 		*"{"*) OC_UPSTREAM_TAGS_JSON="$out"; return 0 ;;
 	esac

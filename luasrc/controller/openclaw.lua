@@ -4,6 +4,7 @@ module("luci.controller.openclaw", package.seeall)
 local paths_ok, oc_paths = pcall(require, "openclaw.paths")
 local devices_ok, oc_devices = pcall(require, "openclaw.devices")
 local backup_ok, oc_backup = pcall(require, "openclaw.backup")
+local doctor_ok, oc_doctor = pcall(require, "openclaw.doctor")
 
 local function shellquote(value)
 	if paths_ok and oc_paths.shellquote then
@@ -434,6 +435,10 @@ function index()
 	-- 设备配对管理 API (v2026.9.1+ 浏览器设备配对审批)
 	entry({"admin", "services", "openclaw", "devices_list"}, call("action_devices_list"), nil).leaf = true
 	entry({"admin", "services", "openclaw", "devices_approve"}, post("action_devices_approve"), nil).leaf = true
+
+	-- 诊断 (#114): 只读 doctor --lint 后台运行 + 结果轮询；修复走 init.d 已有的 doctor --fix 流程
+	entry({"admin", "services", "openclaw", "doctor"}, post("action_doctor"), nil).leaf = true
+	entry({"admin", "services", "openclaw", "doctor_result"}, call("action_doctor_result"), nil).leaf = true
 end-- ═══════════════════════════════════════════
 -- 获取安装路径 (唯一权威来源: UCI 配置)
 -- ═══════════════════════════════════════════
@@ -2661,8 +2666,8 @@ local OC_PORTABLE_TIMEOUT_SH =
 	"wait \"$_oc_p\"; _oc_r=$?; " ..
 	"if [ -e \"$_oc_m\" ]; then rm -f \"$_oc_m\"; return 124; fi; return $_oc_r; }; "
 
-local function run_openclaw_devices_cli(args)
-	local sys = require "luci.sys"
+-- 拼出「以 openclaw 用户、带超时运行 OpenClaw CLI」的 shell 命令；失败返回 nil, 原因
+local function openclaw_cli_user_cmd(args, timeout_secs)
 	local install_path = get_install_path()
 	local node_bin = install_path .. "/node/bin/node"
 	local oc_entry = ""
@@ -2694,16 +2699,23 @@ local function run_openclaw_devices_cli(args)
 		"OPENCLAW_SUPERVISOR_MODE=external OPENCLAW_SERVICE_REPAIR_POLICY=external " ..
 		"NODE_ICU_DATA=%s/node/share/icu NPM_CONFIG_CACHE=%s/.npm npm_config_cache=%s/.npm " ..
 		"TMPDIR=%s/.tmp PATH=%s/node/bin:%s/global/bin:$PATH && " ..
-		"_oc_timeout 20 %s %s %s",
+		"_oc_timeout %d %s %s %s",
 		shellquote(oc_data), shellquote(oc_data), shellquote(oc_data),
 		shellquote(oc_data), shellquote(oc_data), shellquote(install_path),
 		shellquote(oc_data), shellquote(oc_data), shellquote(oc_data),
 		shellquote(install_path), shellquote(install_path),
-		shellquote(node_bin), shellquote(oc_entry), args
+		tonumber(timeout_secs) or 20, shellquote(node_bin), shellquote(oc_entry), args
 	)
-	local cmd = openclaw_user_runner_cmd() ..
-		"_oc_as_openclaw " .. shellquote(inner_cmd) ..
-		" 2>&1; _oc_rc=$?; printf '\\n__EXIT:%d__' \"$_oc_rc\""
+	return openclaw_user_runner_cmd() .. "_oc_as_openclaw " .. shellquote(inner_cmd)
+end
+
+local function run_openclaw_devices_cli(args)
+	local sys = require "luci.sys"
+	local user_cmd, err = openclaw_cli_user_cmd(args, 20)
+	if not user_cmd then
+		return nil, err
+	end
+	local cmd = user_cmd .. " 2>&1; _oc_rc=$?; printf '\\n__EXIT:%d__' \"$_oc_rc\""
 	local output = sys.exec(cmd)
 	local exit_code = 0
 	if output then
@@ -2865,4 +2877,172 @@ function action_devices_approve()
 		results = results,
 		message = message
 	})
+end
+
+-- ═══════════════════════════════════════════
+-- 诊断 API (#114)
+-- ═══════════════════════════════════════════
+local DOCTOR_OUT = "/tmp/openclaw-doctor-lint.out"
+local DOCTOR_ERR = "/tmp/openclaw-doctor-lint.err"
+local DOCTOR_EXIT = "/tmp/openclaw-doctor-lint.exit"
+local DOCTOR_PID = "/tmp/openclaw-doctor-lint.pid"
+local DOCTOR_FIX_LOCK = "/tmp/openclaw-doctor-fix.lock"
+-- 只读检查在 x86 上约 13 秒，低性能 ARM 设备留足余量
+local DOCTOR_TIMEOUT = 150
+-- 修复要等 init.d 跑完 doctor --fix 与网关启动，期间拒绝重复提交
+local DOCTOR_FIX_LOCK_SECS = 600
+local DOCTOR_READ_LIMIT = 1024 * 1024
+
+local function read_small_file(path, limit)
+	local f = io.open(path, "r")
+	if not f then return nil end
+	local content = f:read(limit or DOCTOR_READ_LIMIT)
+	f:close()
+	return content
+end
+
+-- exit 文件存在即视为已结束：PID 会被系统回收，单看 /proc/<pid> 可能误判为仍在运行
+local function doctor_lint_running()
+	if nixio.fs.stat(DOCTOR_EXIT, "type") then return false end
+	local pid = (read_small_file(DOCTOR_PID) or ""):match("^%s*(%d+)%s*$")
+	return pid ~= nil and nixio.fs.stat("/proc/" .. pid, "type") ~= nil
+end
+
+local function pid_file_alive(path)
+	local pid = (read_small_file(path) or ""):match("^%s*(%d+)%s*$")
+	return pid ~= nil and nixio.fs.stat("/proc/" .. pid, "type") ~= nil
+end
+
+-- 安装/升级可能从 LuCI 发起 (有 pid 文件)，也可能从 SSH 手动执行，所以直接看进程参数
+local function openclaw_env_job_running()
+	if pid_file_alive("/tmp/openclaw-setup.pid") or pid_file_alive("/tmp/openclaw-plugin-upgrade.pid") then
+		return true
+	end
+	local iter = nixio.fs.dir("/proc")
+	if not iter then return false end
+	local jobs = { setup = true, ["setup-offline"] = true, upgrade = true }
+	for name in iter do
+		if name:match("^%d+$") then
+			local f = io.open("/proc/" .. name .. "/cmdline", "rb")
+			local raw = f and f:read(4096) or ""
+			if f then f:close() end
+			local argv = {}
+			for a in raw:gmatch("[^%z]+") do argv[#argv + 1] = a end
+			for i = 1, #argv - 1 do
+				if (argv[i] == "openclaw-env" or argv[i]:match("/openclaw%-env$")) and jobs[argv[i + 1]] then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function doctor_json(http, payload)
+	http.prepare_content("application/json")
+	http.write_json(payload)
+end
+
+local function start_doctor_fix(http, sys)
+	local uci = require "luci.model.uci".cursor()
+	-- 禁用时 init.d 的 start_service 直接返回，doctor --fix 不会执行
+	if uci:get("openclaw", "main", "enabled") == "0" then
+		doctor_json(http, { status = "error", error_code = "DOCTOR_SERVICE_DISABLED", message = "服务已禁用，修复需要启动服务。请先启用服务。" })
+		return
+	end
+	if openclaw_env_job_running() then
+		doctor_json(http, { status = "error", error_code = "DOCTOR_BUSY", message = "正在安装或升级，请等它结束后再修复。" })
+		return
+	end
+	local lock_at = tonumber((read_small_file(DOCTOR_FIX_LOCK) or ""):match("%d+"))
+	if lock_at and os.time() - lock_at >= 0 and os.time() - lock_at < DOCTOR_FIX_LOCK_SECS then
+		doctor_json(http, { status = "error", error_code = "DOCTOR_FIX_RUNNING", message = "上一次修复还在进行，请稍后再试。" })
+		return
+	end
+	local install_path = get_install_path()
+	if not nixio.fs.stat(install_path .. "/data/.openclaw", "type") then
+		doctor_json(http, { status = "error", error_code = "DOCTOR_NOT_INSTALLED", message = "OpenClaw 未安装。" })
+		return
+	end
+	local lf = io.open(DOCTOR_FIX_LOCK, "w")
+	if lf then lf:write(tostring(os.time())); lf:close() end
+	-- 删除版本标记后重启：init.d 会以 openclaw 用户执行 doctor --fix，
+	-- 随后完成 config validate、权限修复、关键字段补全与 token 同步
+	nixio.fs.remove(install_path .. "/data/.openclaw/.doctor_ran_version")
+	sys.exec("logger -t openclaw 'LuCI 请求修复：重启服务，由 init.d 执行 doctor --fix 流程'; " ..
+		"( /etc/init.d/openclaw restart; rm -f " .. DOCTOR_FIX_LOCK .. " ) </dev/null >/dev/null 2>&1 &")
+	doctor_json(http, { status = "ok", mode = "fix", message = "服务正在重启并执行 doctor --fix，通常需要 1~3 分钟。" })
+end
+
+function action_doctor()
+	local http = require "luci.http"
+	local sys = require "luci.sys"
+	if not doctor_ok or not oc_doctor then
+		doctor_json(http, { status = "error", error_code = "DOCTOR_HELPER_UNAVAILABLE", message = "诊断模块不可用" })
+		return
+	end
+	local mode = http.formvalue("mode") or "lint"
+	if mode == "fix" then
+		start_doctor_fix(http, sys)
+		return
+	elseif mode ~= "lint" then
+		doctor_json(http, { status = "error", error_code = "DOCTOR_BAD_MODE", message = "未知诊断模式" })
+		return
+	end
+
+	if doctor_lint_running() then
+		doctor_json(http, { status = "ok", mode = "lint", message = "诊断正在运行" })
+		return
+	end
+	local user_cmd, err = openclaw_cli_user_cmd("doctor --lint", DOCTOR_TIMEOUT)
+	if not user_cmd then
+		doctor_json(http, { status = "error", error_code = "DOCTOR_UNAVAILABLE", message = err })
+		return
+	end
+	nixio.fs.remove(DOCTOR_EXIT)
+	nixio.fs.remove(DOCTOR_OUT)
+	nixio.fs.remove(DOCTOR_ERR)
+	-- 先以 600 权限建好输出文件；umask 只作用于这一步，不传给以 openclaw 用户运行的 node。
+	-- stdout 只有 JSON，stderr 单独存放，避免日志里的花括号干扰解析。
+	sys.exec("( umask 077; : > " .. DOCTOR_OUT .. "; : > " .. DOCTOR_ERR .. " ); " ..
+		"( " .. user_cmd .. " > " .. DOCTOR_OUT .. " 2> " .. DOCTOR_ERR .. "; echo $? > " .. DOCTOR_EXIT ..
+		" ) </dev/null >/dev/null 2>&1 & echo $! > " .. DOCTOR_PID)
+	doctor_json(http, { status = "ok", mode = "lint", message = "诊断已开始" })
+end
+
+function action_doctor_result()
+	local http = require "luci.http"
+	local json = require "luci.jsonc"
+	if not doctor_ok or not oc_doctor then
+		doctor_json(http, { state = "failed", error_code = "DOCTOR_HELPER_UNAVAILABLE", message = "诊断模块不可用" })
+		return
+	end
+	if doctor_lint_running() then
+		doctor_json(http, { state = "running" })
+		return
+	end
+	local exit_code = tonumber((read_small_file(DOCTOR_EXIT) or ""):match("%d+"))
+	if not exit_code then
+		doctor_json(http, { state = "idle" })
+		return
+	end
+	if exit_code == 124 then
+		doctor_json(http, { state = "failed", exit_code = exit_code, error_code = "DOCTOR_TIMEOUT", message = string.format("诊断超过 %d 秒未完成，已中止。", DOCTOR_TIMEOUT) })
+		return
+	end
+	-- --lint 有发现时退出码为 1，以 JSON 内容为准
+	local report, error_code, message = oc_doctor.parse_lint(read_small_file(DOCTOR_OUT) or "", json.parse, read_small_file(DOCTOR_ERR) or "")
+	if not report then
+		doctor_json(http, { state = "failed", exit_code = exit_code, error_code = error_code, message = message })
+		return
+	end
+	http.prepare_content("application/json")
+	http.write(json.stringify({
+		state = "done",
+		exit_code = exit_code,
+		ok = report.ok,
+		checks_run = report.checks_run,
+		truncated = report.truncated,
+		findings = report.findings,
+	}))
 end
