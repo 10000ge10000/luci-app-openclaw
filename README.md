@@ -243,6 +243,18 @@ LuCI → 服务 → OpenClaw →「💾 备份/恢复」：
 
 恢复只会写入 OpenClaw 状态目录（如 `/opt/openclaw/data/.openclaw`）。上传的备份不能包含状态目录之外的文件或链接，否则会被拒绝。
 
+## 诊断与修复
+
+LuCI → 服务 → OpenClaw →「🩺 诊断」：以 openclaw 用户运行 `openclaw doctor --lint`，只做检查，不改配置，结果按「错误 / 警告 / 提示」列出，并附上官方给的处理建议。有些条目只是安全提醒，比如网关对局域网开放、`openclaw.json` 里有明文 token，不一定要处理。
+
+诊断面板里的「🛠️ 修复」会重启服务，由启动脚本以 openclaw 用户执行 `openclaw doctor --fix`，之后照常校验配置、修正目录权限、同步 token，网关恢复后页面会自动再诊断一次。`doctor --fix` 会按官方建议改写 `openclaw.json`，可能删除无效或过时的配置项，修复前建议先备份。安装或升级进行中时不能修复。
+
+`doctor --lint` 需要较新的 OpenClaw 核心（`2026.9.36` 已验证可用）。核心太旧时页面会提示，可以改用「配置管理」终端菜单里的健康检查。
+
+## 网关只监听本机时打开控制台
+
+绑定模式为 `loopback` 时（`uci get openclaw.main.bind`），网关只监听 `127.0.0.1`，「打开控制台」访问的 `路由器IP:18789` 会被拒绝。「Web 控制台」页会显示 SSH 隧道命令，在电脑上执行后打开 `http://localhost:18790/` 即可。绑定模式以 UCI 为准，每次启动都会写回 `openclaw.json`，直接改 JSON 不会生效。
+
 ## 已知说明
 
 - OpenClaw 的 diagnostic heartbeat 可能在日志中出现类似周期性探测记录。它不是一次真实用户对话请求；如需降低噪音，优先在 OpenClaw 配置或日志采集侧降低诊断日志级别，不建议直接修改模型调用逻辑。
