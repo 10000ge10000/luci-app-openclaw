@@ -42,6 +42,15 @@ if printf '%s' "$custom_url_branch" | grep -Fq "appendGatewayToken(uciHttpsConso
 	fail "custom HTTPS URL must never receive the Gateway token"
 fi
 
+# #108: bind=loopback 且没有 HTTPS 控制台地址时，提示弹出需要走 SSH 隧道，而不是引导用户改绑定。
+grep -Fq 'data-gateway-bind="<%=console_utils.html_attr(gateway_bind)%>"' "$CONSOLE_VIEW" || fail "gateway bind should be passed through an escaped HTML attribute"
+grep -Fq 'id="oc-console-loopback-hint"' "$CONSOLE_VIEW" || fail "console view should warn when the gateway only listens on loopback"
+loopback_branch=$(sed -n '/function updateLoopbackHint/,/^\t}/p' "$CONSOLE_VIEW")
+printf '%s' "$loopback_branch" | grep -Fq "gatewayBind !== 'loopback'" || fail "loopback hint should depend on the UCI bind mode"
+printf '%s' "$loopback_branch" | grep -Fq "hasHttpsConsole" || fail "loopback hint should be skipped when an HTTPS console URL is configured"
+printf '%s' "$loopback_branch" | grep -Fq "tunnelCommand" || fail "loopback hint should show the SSH tunnel command"
+grep -Fq "updateLoopbackHint(isLocalHost)" "$CONSOLE_VIEW" || fail "context hint update should refresh the loopback hint"
+
 cr=$(printf '\r')
 if LC_ALL=C grep -q "$cr" "$CONSOLE_VIEW"; then
 	fail "console view should use LF line endings"

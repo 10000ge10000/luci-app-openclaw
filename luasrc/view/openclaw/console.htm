@@ -8,6 +8,7 @@
 local uci = require "luci.model.uci".cursor()
 local console_utils = require "openclaw.console"
 local port = uci:get("openclaw", "main", "port") or "18789"
+local gateway_bind = uci:get("openclaw", "main", "bind") or "lan"
 local raw_console_url = tostring(uci:get("openclaw", "main", "console_url") or ""):gsub("^%s+", ""):gsub("%s+$", "")
 local https_console_url = console_utils.normalize_https_url(raw_console_url) or ""
 %>
@@ -155,7 +156,12 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 	⚠️ <strong>浏览器安全提示</strong>：当前正在通过 HTTPS 访问 LuCI，而 OpenClaw 网关默认提供 HTTP 服务。在新窗口打开 HTTP 控制台时浏览器可能提示「不安全」，如需全程 HTTPS，请在基本设置中配置 HTTPS 控制台地址（反向代理）。
 </div>
 
-<div id="oc-console-context-hint" style="display:none; padding:10px 14px; margin-bottom:14px; background:#e6f4ff; border:1px solid #91caff; border-left:4px solid #1677ff; border-radius:6px; font-size:13px; color:#0958d9; line-height:1.6;">
+<div id="oc-console-loopback-hint" style="display:none; padding:10px 14px; margin-bottom:14px; background:#fffbe6; border:1px solid #ffe58f; border-left:4px solid #faad14; border-radius:6px; font-size:13px; color:#874d00; line-height:1.6;">
+	⚠️ <strong>网关只监听本机（绑定模式 loopback）</strong>：「打开控制台」默认访问路由器地址 <code id="oc-console-loopback-addr"></code>，这个地址不对局域网开放，浏览器会提示拒绝连接。<br/>
+	请先在电脑上建立 SSH 隧道：<code id="oc-console-loopback-tunnel"></code>，再打开 <code>http://localhost:18790/</code>。不需要改网关的绑定模式；改成 lan 会让局域网内所有设备都能访问网关端口。
+</div>
+
+<div id="oc-console-context-hint"style="display:none; padding:10px 14px; margin-bottom:14px; background:#e6f4ff; border:1px solid #91caff; border-left:4px solid #1677ff; border-radius:6px; font-size:13px; color:#0958d9; line-height:1.6;">
 	<div style="font-weight:600; margin-bottom:4px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
 		<span>💡 访问条件提示（图片/附件与安全上下文）</span>
 		<a id="oc-console-direct-btn" href="#" target="_blank" rel="noopener noreferrer" class="btn-action" style="background:#fff; color:#0958d9; border-color:#91caff; font-weight:normal; text-decoration:none; display:inline-flex; align-items:center; gap:4px;">
@@ -171,7 +177,7 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 	</div>
 </div>
 
-<span id="oc-console-config" data-console-url="<%=console_utils.html_attr(https_console_url)%>" style="display:none;"></span>
+<span id="oc-console-config" data-console-url="<%=console_utils.html_attr(https_console_url)%>" data-gateway-bind="<%=console_utils.html_attr(gateway_bind)%>" style="display:none;"></span>
 
 <div class="oc-console-wrap" id="oc-console-wrap">
 	<div id="oc-console-container">
@@ -200,8 +206,10 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 	var actionsEl = document.getElementById('oc-console-actions');
 	var openBtn = document.getElementById('oc-console-open-btn');
 	var launcherEl = null;
+	var gatewayBind = consoleConfigEl ? (consoleConfigEl.getAttribute('data-gateway-bind') || '') : '';
+	var tunnelCommand = 'ssh -N -L 127.0.0.1:18790:127.0.0.1:' + gwPort + ' root@' + window.location.hostname;
 	var tunnelCommandEl = document.getElementById('oc-console-tunnel-command');
-	if (tunnelCommandEl) tunnelCommandEl.textContent = 'ssh -N -L 127.0.0.1:18790:127.0.0.1:' + gwPort + ' root@' + window.location.hostname;
+	if (tunnelCommandEl) tunnelCommandEl.textContent = tunnelCommand;
 
 	function getGatewayBaseUrl() {
 		var host = window.location.hostname;
@@ -224,7 +232,26 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 		var hintEl = document.getElementById('oc-console-context-hint');
 		var directBtn = document.getElementById('oc-console-direct-btn');
 		if (directBtn) directBtn.href = getExternalConsoleUrl();
-		if (hintEl) hintEl.style.display = getGatewayBaseUrl().indexOf('http://localhost') === 0 || getGatewayBaseUrl().indexOf('http://127.0.0.1') === 0 ? 'none' : 'block';
+		var isLocalHost = getGatewayBaseUrl().indexOf('http://localhost') === 0 || getGatewayBaseUrl().indexOf('http://127.0.0.1') === 0;
+		if (hintEl) hintEl.style.display = isLocalHost ? 'none' : 'block';
+		updateLoopbackHint(isLocalHost);
+	}
+
+	// #108: bind=loopback 时网关只监听 127.0.0.1/::1，默认的「路由器IP:端口」必然被拒绝。
+	// 配置了 HTTPS 控制台地址（反向代理）时弹出走那个地址，不受影响。
+	function updateLoopbackHint(isLocalHost) {
+		var loopbackHintEl = document.getElementById('oc-console-loopback-hint');
+		if (!loopbackHintEl) return;
+		var hasHttpsConsole = uciHttpsConsoleUrl && uciHttpsConsoleUrl.indexOf('https://') === 0;
+		if (gatewayBind !== 'loopback' || hasHttpsConsole || isLocalHost) {
+			loopbackHintEl.style.display = 'none';
+			return;
+		}
+		var addrCodeEl = document.getElementById('oc-console-loopback-addr');
+		if (addrCodeEl) addrCodeEl.textContent = window.location.hostname + ':' + gwPort;
+		var tunnelCodeEl = document.getElementById('oc-console-loopback-tunnel');
+		if (tunnelCodeEl) tunnelCodeEl.textContent = tunnelCommand;
+		loopbackHintEl.style.display = 'block';
 	}
 
 	var retryTimer = null;
