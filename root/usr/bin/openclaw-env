@@ -16,14 +16,14 @@
 set -e
 
 # ── Node.js 版本策略 ──
-# 24.24.0 (24 LTS) 同时满足 OpenClaw 2026.3.x ~ 2026.10.x 全部 engines.node，
+# 24.24.0 (24 LTS) 满足兼容矩阵里所有核心版本的 engines.node，
 # 因此升级时先换 Node、回滚到旧版 OpenClaw 时也无需降级 Node。
 NODE_VERSION_V2="24.24.0"
 # 默认使用 V2 版本 (可通过 NODE_VERSION 环境变量覆盖)
 NODE_VERSION="${NODE_VERSION:-${NODE_VERSION_V2}}"
 # 默认通道 (extended-stable) 的已验证版本，需与 openclaw-compat.json 保持一致 (测试会校验)
 OC_TESTED_VERSION="2026.9.36"
-# 已验证版本 engines.node 的最低要求。
+# 尚未安装时的保守下限，兼顾 2026.9.36 和 2026.10.9 的回滚需求。
 # 安装成功后还会从 package.json 再做一次强校验。
 OC_NODE_MIN_VERSION="${OC_NODE_MIN_VERSION:-24.22.1}"
 # 支持底线: 兼容矩阵内最低版本 (2026.9.1) 的要求，已安装包的 engines 不能把要求拉低到它以下
@@ -87,12 +87,20 @@ export OPENCLAW_STATE_DIR OPENCLAW_CONFIG_PATH NODE_BASE OC_GLOBAL OC_DATA CONFI
 _oc_fix_opt() {
 	# 如果基础路径不是 /opt，无需修复
 	[ "$OC_BASE_PATH" != "/opt" ] && return 0
-	# 如果 /opt 可正常写入，无需修复
-	if mkdir -p /opt/openclaw/.probe 2>/dev/null; then
-		rmdir /opt/openclaw/.probe 2>/dev/null
+	# 使用临时探针，不能因为只读分区、空间不足或权限错误就改挂载。
+	local parent=/opt probe err
+	[ ! -d /opt/openclaw ] || parent=/opt/openclaw
+	probe="$parent/.openclaw-write-$$"
+	if err=$(LC_ALL=C mkdir "$probe" 2>&1); then
+		rmdir "$probe" 2>/dev/null
 		return 0
 	fi
-	# /opt 不可写且 overlay upper 层存在 — 执行 bind mount 修复
+	[ -d /opt ] || return 0
+	case "$err" in
+		*"Directory not empty"*) ;;
+		*) log_error "无法写入 /opt，未更改挂载。$err"; return 1 ;;
+	esac
+	# 仅在已知的 OverlayFS 冲突下执行 bind mount 修复。
 	if [ -d /overlay/upper/opt ]; then
 		# 确保 upper 层有 openclaw 目录
 		mkdir -p /overlay/upper/opt/openclaw 2>/dev/null
@@ -101,7 +109,6 @@ _oc_fix_opt() {
 	fi
 	return 1
 }
-_oc_fix_opt
 
 NODE_BIN="${NODE_BASE}/bin/node"
 NPM_BIN="${NODE_BASE}/bin/npm"
@@ -190,6 +197,24 @@ ensure_openclaw_user() {
 	echo 'openclaw:x:0:0:99999:7:::' >> /etc/shadow
 	echo "openclaw:x:${oc_gid}:" >> /etc/group
 	log_info "已创建 openclaw 系统用户 (uid=${oc_uid}, gid=${oc_gid})"
+}
+
+# 只限制需要下载整套核心的操作。预放置初始化、修 npm 和仅升级 LuCI 不受影响。
+# Kwrt x86_64 实测 2026.11.35 候选目录约 627 MiB，独立 npm 缓存约 309 MiB。
+# 这里检查可预知的最低空间，用户数据的备份大小和附加插件还可能增加占用。
+oc_check_core_space() {
+	local need_mb="$1" path="$OC_INSTALL_PATH" free_kb
+	if command -v oc_find_existing_path >/dev/null 2>&1; then
+		path=$(oc_find_existing_path "$path")
+	fi
+	free_kb=$(df -Pk "$path" 2>/dev/null | awk 'END {if ($4 ~ /^[0-9]+$/) print $4}')
+	case "$free_kb" in
+		''|*[!0-9]*) log_warn "无法读取 $path 可用空间，请确认安装分区容量"; return 0 ;;
+	esac
+	if [ "$((free_kb / 1024))" -lt "$need_mb" ]; then
+		log_error "$path 可用 $((free_kb / 1024)) MiB，本次操作至少需要 ${need_mb} MiB。请先释放空间或使用更大的存储。"
+		return 1
+	fi
 }
 
 probe_install_root() {
@@ -1275,6 +1300,7 @@ do_setup() {
 	echo "  数据路径:   ${OC_DATA}"
 	echo ""
 
+	oc_check_core_space 2048 || exit 1
 	ensure_openclaw_user
 	probe_install_root
 	if [ -e "$OC_INSTALL_PATH" ]; then
@@ -1916,6 +1942,7 @@ upgrade_openclaw() {
 }
 
 do_upgrade() {
+	oc_check_core_space 1024 || exit 1
 	upgrade_openclaw "$@"
 }
 
@@ -2115,6 +2142,9 @@ do_setup_offline() {
 }
 
 # ── 主入口 ──
+case "${1:-}" in
+	setup|setup-offline|upgrade|node) _oc_fix_opt || exit 1 ;;
+esac
 case "${1:-}" in
 	setup)
 		oc_run_with_npm_cache_cleanup do_setup

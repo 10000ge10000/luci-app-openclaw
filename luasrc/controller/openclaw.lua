@@ -1631,7 +1631,7 @@ end
 -- ═══════════════════════════════════════════
 -- 系统配置检测 API (安装前检测)
 -- 检测内存和磁盘空间是否满足最低要求
--- 要求: 内存 > 1GB, 磁盘可用空间 > 2GB (OpenClaw v2026.3.28+ 包体积约 200MB)
+-- 检测初装空间。升级时还要保留正在使用的版本。
 -- 支持自定义安装路径，检测对应路径的磁盘空间
 -- ═══════════════════════════════════════════
 function action_check_system()
@@ -1643,7 +1643,7 @@ function action_check_system()
 	local raw_install_path = http.formvalue("install_path") or uci:get("openclaw", "main", "install_path") or "/opt"
 	local install_path = normalize_install_base(raw_install_path)
 
-	-- 最低要求配置 (v2026.3.28: 包体积 ~200MB, 建议 2GB 可用空间)
+	-- 初装所需磁盘空间与 openclaw-env 的预检查一致。
 	local MIN_MEMORY_MB = 1024      -- 1GB
 	local MIN_DISK_MB = 2048        -- 2GB
 

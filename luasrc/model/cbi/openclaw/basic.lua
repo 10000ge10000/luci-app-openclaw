@@ -342,7 +342,7 @@ act.cfgvalue = function(self, section)
 	html[#html+1] = '}'
 	-- 磁盘空间
 	html[#html+1] = 'if(ll.indexOf("no space")>=0||ll.indexOf("disk full")>=0||ll.indexOf("enospc")>=0){'
-	html[#html+1] = 'reasons.push("💾 <b>磁盘空间不足</b> — Node.js + OpenClaw 需要约 200MB 空间。<br/>&nbsp;&nbsp;💡 解决: 运行 <code>df -h</code> 检查可用空间，清理不需要的文件或使用外部存储。");'
+	html[#html+1] = 'reasons.push("💾 <b>磁盘空间不足</b> — 初装至少需 2 GiB，升级核心至少需 1 GiB 可用空间。<br/>&nbsp;&nbsp;运行 <code>df -h</code> 检查安装分区。备份和附加插件还需要额外空间。");'
 	html[#html+1] = '}'
 	-- 架构不支持
 	html[#html+1] = 'if(ll.indexOf("不支持的 cpu 架构")>=0||ll.indexOf("不支持的架构")>=0){'
