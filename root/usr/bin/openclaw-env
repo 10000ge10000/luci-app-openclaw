@@ -22,7 +22,7 @@ NODE_VERSION_V2="24.24.0"
 # 默认使用 V2 版本 (可通过 NODE_VERSION 环境变量覆盖)
 NODE_VERSION="${NODE_VERSION:-${NODE_VERSION_V2}}"
 # 默认通道 (extended-stable) 的已验证版本，需与 openclaw-compat.json 保持一致 (测试会校验)
-OC_TESTED_VERSION="2026.9.36"
+OC_TESTED_VERSION="2026.11.35"
 # 尚未安装时的保守下限，兼顾 2026.9.36 和 2026.10.9 的回滚需求。
 # 安装成功后还会从 package.json 再做一次强校验。
 OC_NODE_MIN_VERSION="${OC_NODE_MIN_VERSION:-24.22.1}"
@@ -1434,7 +1434,7 @@ upgrade_openclaw() {
 	local target_pkg="openclaw@${OC_TARGET_VER}"
 	echo "目标版本: ${target_ver}"
 
-	# 先把 Node.js 升级到推荐版本 (2026.9.34+ 要求 >= 24.22.1)。
+	# 先把 Node.js 升级到推荐版本，确保新旧核心均可运行。
 	# 推荐的 24.x 同时满足旧版 OpenClaw 的 engines，后续步骤失败或显式回滚时旧版本仍可运行；
 	# download_node 只在新运行时完整解压并通过校验后才替换旧目录。
 	local node_rc=0

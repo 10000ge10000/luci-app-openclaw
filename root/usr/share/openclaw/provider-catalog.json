@@ -3,11 +3,13 @@
     "AI 模型提供商目录 —— 交互式菜单 (oc-config-interactive.js) 与传统 Shell 菜单 (oc-config.sh)",
     "共用的唯一数据源，二者都通过 oc-providers.js 读取，不各自维护列表。",
     "",
-    "数据来源与核实方式 (2026-11-01):",
+    "数据来源与核实方式 (2026-12-26):",
     "  - authChoice / env / 外部插件包名: 上游 dist 内 official-external-provider-catalog 与",
     "    dist/extensions/*/openclaw.plugin.json 的 providerAuthChoices。",
     "  - provider / baseUrl / defaultModel: 在 2026.9.36 与 2026.10.9 上用假 Key 实跑",
-    "    openclaw onboard --non-interactive --auth-choice <choice>，读取写入后的配置。两版结果一致。",
+    "    openclaw onboard --non-interactive --auth-choice <choice>，读取写入后的配置。",
+    "  - 2026.11.35 和 2026.12.21 分别实跑 38 种 API Key 方式，核对认证库、区域地址与默认模型。",
+    "    coreOverrides 只覆盖已验证版本的差异。Vercel 写入凭据后需要用户选模型，故默认值为 null。",
     "  - models: 同一次实跑中上游写入 agents.defaults.models 的模型 + 插件清单 modelCatalog 静态目录，",
     "    仅收录两个版本都存在的 ID。",
     "  - keyUrl: 仅采用上游 docs/providers/*.md 中出现的官方控制台地址；没有的留空，菜单改显示 docs。",
@@ -21,8 +23,51 @@
     "  - 上游升级后重新跑核实并更新 verifiedWith；未核实的版本仍可用，菜单会提示「未核实」。"
   ],
   "schema": 1,
-  "verifiedWith": ["2026.9.36", "2026.10.9"],
-  "verifiedAt": "2026-11-01",
+  "verifiedWith": ["2026.9.36", "2026.10.9", "2026.11.35", "2026.12.21"],
+  "verifiedAt": "2026-12-26",
+  "coreOverrides": [
+    {
+      "versions": ["2026.11.35", "2026.12.21"],
+      "defaults": {
+        "anthropic:api": "claude-opus-5-6",
+        "google:api": "gemini-4-carbon",
+        "together:api": "zai-org/GLM-5.2",
+        "vercel-ai-gateway:api": null
+      },
+      "models": {
+        "anthropic": [
+          { "id": "claude-opus-5-6", "tier": "高性能", "desc": "Claude Opus 5.6 (上游默认)" },
+          { "id": "claude-sonnet-5-6", "tier": "均衡", "desc": "Claude Sonnet 5.6" },
+          { "id": "claude-sonnet-5-5", "tier": "均衡", "desc": "Claude Sonnet 5.5" }
+        ],
+        "google": [
+          { "id": "gemini-4-carbon", "tier": "高性能", "desc": "Gemini 4 Carbon (上游默认)" },
+          { "id": "gemini-3.8-flash", "tier": "均衡", "desc": "Gemini 3.8 Flash" },
+          { "id": "gemini-3.5-flash-lite", "tier": "经济", "desc": "Gemini 3.5 Flash-Lite" }
+        ],
+        "minimax": [
+          { "id": "MiniMax-M3", "tier": "高性能", "desc": "MiniMax M3 (上游默认)" },
+          { "id": "MiniMax-M3.1-Flash", "tier": "快速", "desc": "MiniMax M3.1 Flash" }
+        ],
+        "together": [
+          { "id": "zai-org/GLM-5.2", "tier": "均衡", "desc": "GLM-5.2 (上游默认)" }
+        ],
+        "vercel-ai-gateway": []
+      }
+    },
+    {
+      "versions": ["2026.12.21"],
+      "defaults": { "zai-coding:cn": "glm-5.4", "zai-coding:global": "glm-5.4" },
+      "models": {
+        "zai": [
+          { "id": "glm-5.4", "tier": "高性能", "desc": "GLM-5.4 (Coding Plan 默认)" },
+          { "id": "glm-5.2", "tier": "均衡", "desc": "GLM-5.2 (按量默认)" },
+          { "id": "glm-5.3-flash", "tier": "快速", "desc": "GLM-5.3 Flash (支持图片)" },
+          { "id": "glm-5-turbo", "tier": "经济", "desc": "GLM-5 Turbo" }
+        ]
+      }
+    }
+  ],
   "docsBase": "https://docs.openclaw.ai/providers/",
   "groups": [
     { "id": "official", "label": "官方 API (按量付费)" },

@@ -174,7 +174,7 @@ jobs:
 
             | 文件 | 版本 | 用途 |
             |------|------|------|
-            | `node-v24.24.0-linux-arm64-musl.tar.xz` | V2 (当前) | OpenClaw 2026.9.36 / 2026.10.9 (要求 >=24.22.1 <25 \|\| >=26.12.1) |
+            | `node-v24.24.0-linux-arm64-musl.tar.xz` | V2 (当前) | OpenClaw 2026.11.35 / 2026.12.21，兼容 2026.9.36 和 2026.10.9 |
             | `node-v22.23.2-linux-arm64-musl.tar.xz` | 旧 V2 | OpenClaw 2026.9.1 (插件 v2.2.x 基线) |
             | `node-v22.x.x-linux-arm64-musl.tar.xz` | V1 (旧版) | OpenClaw v2026.3.8 及更早版本 |
 

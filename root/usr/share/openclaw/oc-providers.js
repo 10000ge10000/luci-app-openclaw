@@ -97,6 +97,18 @@ function loadCatalog() {
   if (!cat || cat.schema !== 1 || !Array.isArray(cat.providers) || !Array.isArray(cat.groups)) {
     throw new Error(`provider 目录格式不正确: ${CATALOG_FILE}`);
   }
+  // 只应用当前核心实测过的差异。锁定旧版本时保留原先的候选模型和默认值。
+  const version = installedOpenClawVersion();
+  for (const patch of cat.coreOverrides || []) {
+    if (!patch.versions.includes(version)) continue;
+    Object.assign(cat.models, patch.models);
+    for (const p of cat.providers) {
+      for (const method of p.methods) {
+        const ref = p.id + ':' + method.id;
+        if (Object.hasOwn(patch.defaults, ref)) method.defaultModel = patch.defaults[ref];
+      }
+    }
+  }
   catalogCache = cat;
   return cat;
 }
@@ -431,6 +443,7 @@ function applyApiKey(ref, key, opts = {}) {
     if (res.status !== 0) return { ok: false, reason: failureReason(res) };
   }
   const fin = finalizeDefault(f.method.provider, prev, opts);
+  if (!fin.primary) notes.push('凭据已保存，尚未设置默认模型。请从模型列表中选择或手动输入模型 ID。');
   return { ok: true, provider: f.method.provider, primary: fin.primary, notes: [...notes, ...fin.notes] };
 }
 
@@ -637,7 +650,7 @@ function cacheFile(provider) {
 function readCache(provider) {
   try {
     const j = JSON.parse(fs.readFileSync(cacheFile(provider), 'utf8'));
-    if (j && Array.isArray(j.models)) return j;
+    if (j && j.version === installedOpenClawVersion() && Array.isArray(j.models)) return j;
   } catch {}
   return null;
 }

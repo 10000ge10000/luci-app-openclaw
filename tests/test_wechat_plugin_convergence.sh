@@ -93,6 +93,10 @@ check_plan 2026.9.36 2.4.9 ok
 check_plan 2026.9.36 2.4.10 ok
 check_plan 2026.10.9 2.4.9 upgrade   # 2.4.10 才适配 2026.10
 check_plan 2026.10.9 2.4.10 ok
+for ver in 2026.11.35 2026.12.21; do
+	check_plan "$ver" 2.4.9 upgrade
+	check_plan "$ver" 2.4.10 ok
+done
 check_plan 2026.10.9 2.5.0 ok        # 用户自行装的更新版本不降级
 check_plan 2026.9.36 2.4.9-beta.0 upgrade  # 无法严格解析时按矩阵收敛
 check_plan 2026.9.36 "" upgrade

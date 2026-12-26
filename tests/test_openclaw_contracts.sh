@@ -6,7 +6,7 @@ fail() {
 	exit 1
 }
 
-grep -q "OC_TESTED_VERSION=\"2026.9.36\"" root/usr/bin/openclaw-env || fail "tested OpenClaw version not pinned"
+grep -q "OC_TESTED_VERSION=\"2026.11.35\"" root/usr/bin/openclaw-env || fail "tested OpenClaw version not pinned"
 grep -q "NODE_VERSION_V2=\"24.24.0\"" root/usr/bin/openclaw-env || fail "default Node.js version not pinned"
 grep -q "OC_NODE_MIN_VERSION=\"\${OC_NODE_MIN_VERSION:-24.22.1}\"" root/usr/bin/openclaw-env || fail "minimum Node.js version not pinned"
 

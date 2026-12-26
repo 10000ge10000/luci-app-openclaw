@@ -26,12 +26,12 @@
     "extended-stable": {
       "label": "长期稳定版",
       "description": "官方长期维护通道，只接收修复，适合路由器长期运行",
-      "verified": "2026.9.36"
+      "verified": "2026.11.35"
     },
     "latest": {
       "label": "最新正式版",
       "description": "官方最新正式发布，功能更新快",
-      "verified": "2026.10.9"
+      "verified": "2026.12.21"
     }
   },
   "wechat": {
@@ -46,6 +46,32 @@
     "postinstallFile": "scripts/postinstall-bundled-plugins.mjs"
   },
   "versions": {
+    "2026.12.21": {
+      "channel": "latest",
+      "published": "2026-12-25",
+      "engines": ">=24.16.0 <25 || >=26.1.0",
+      "integrity": "sha512-+Yx0FFD8/CSCXBvWAU6N4GCFBD1w7L0tQYNkcWv0u7vsW2CzVFXrcsRVI7HdeLxSYA4rhm/M/apg41J0r+bCjQ==",
+      "unpackedSize": 256394632,
+      "sqliteVec": "0.1.9",
+      "wechat": { "minPlugin": "2.4.10" },
+      "verification": {
+        "cliSchema": "2026-12-26 macOS arm64 + Node 24.24.0，实测 onboard、models auth、插件安装、自定义 API、config validate、doctor 和 Gateway 启动。配置测试使用占位凭据。",
+        "device": "2026-12-26 Kwrt 25.12-SNAPSHOT x86_64 musl，独立目录，Node 24.24.0。安装、配置校验、微信 2.4.10 运行时加载、Gateway /health 和 /readyz 通过。实测从 2026.9.36 和 2026.11.35 的测试配置迁移。未使用真实模型账号或登录微信。"
+      }
+    },
+    "2026.11.35": {
+      "channel": "extended-stable",
+      "published": "2026-12-25",
+      "engines": ">=24.16.0 <25 || >=26.1.0",
+      "integrity": "sha512-H61PzYHid4RSE33vidd3/un2/IpFSqjcdfGgorGhuZi16Ca13DovCfCyIT2LoHNETnKHWc4V4XKh2dJOYE6g3g==",
+      "unpackedSize": 318925424,
+      "sqliteVec": "0.1.9",
+      "wechat": { "minPlugin": "2.4.10" },
+      "verification": {
+        "cliSchema": "2026-12-26 macOS arm64 + Node 24.24.0，实测 onboard、models auth、插件安装、自定义 API、config validate、doctor 和 Gateway 启动。配置测试使用占位凭据。",
+        "device": "2026-12-26 Kwrt 25.12-SNAPSHOT x86_64 musl，独立目录，Node 24.24.0。安装、配置校验、微信 2.4.10 运行时加载、Gateway /health 和 /readyz 通过。实测从 2026.9.36 的测试配置迁移，完整备份、配置备份及隔离恢复。未使用真实模型账号或登录微信。"
+      }
+    },
     "2026.10.9": {
       "channel": "latest",
       "published": "2026-10-29",

@@ -180,16 +180,16 @@ for mutate in \
 done
 
 # ── 5. engines.node 范围语义与严格 semver 边界比对校验 ──
-# 默认规则取自默认通道已验证版本 (2026.9.36 / 2026.10.9): ">=24.22.1 <25 || >=26.12.1"
+# 默认规则取自默认通道已验证版本 (2026.11.35 / 2026.12.21): ">=24.16.0 <25 || >=26.1.0"
 
 # 合法版本
-for v in 24.24.0 24.22.1 24.30.0 26.12.1 27.0.0; do
+for v in 24.16.0 24.22.1 24.24.0 24.30.0 26.1.0 26.12.1 27.0.0; do
 	"$NODE_BIN" "$CONTRACT_JS" validate-node-version "$v" >/dev/null 2>&1 || fail "Node $v must be valid"
 done
 
 # 非法版本: 低于最低要求或落在空档 (退出码 1)。22.x 是 v2.2.x 的默认 Node，
 # 新版 OpenClaw 必须拒绝，迫使升级流程先升级 Node 再升级 OpenClaw。
-for v in 22.23.2 22.22.3 24.15.0 24.22.0 25.9.0 26.12.0; do
+for v in 22.23.2 22.22.3 24.15.0 24.15.99 25.9.0 26.0.99; do
 	set +e
 	"$NODE_BIN" "$CONTRACT_JS" validate-node-version "$v" >/dev/null 2>&1
 	rc=$?
@@ -1286,7 +1286,7 @@ grep -q -- "--omit=optional" "$MOCK_PRESERVE_ARGS" || fail "upgrade_openclaw mus
 
 # ── 12. 构建脚本与发布工作流版本与架构一致性 ──
 grep -q 'NODE_VERSION_V2="24.24.0"' "$ENV_SCRIPT" || fail "NODE_VERSION_V2 must be pinned to 24.24.0"
-grep -q 'OC_TESTED_VERSION="2026.9.36"' "$ENV_SCRIPT" || fail "OC_TESTED_VERSION must be pinned to 2026.9.36"
+grep -q 'OC_TESTED_VERSION="2026.11.35"' "$ENV_SCRIPT" || fail "OC_TESTED_VERSION must be pinned to 2026.11.35"
 grep -q 'node-v24.24.0-linux-arm64-musl.tar.xz' "$WORKFLOW" || fail "workflow must produce node-v24.24.0-linux-arm64-musl.tar.xz"
 grep -Fq 'Actual Alpine Node.js version (${ACTUAL_VER}) does not match requested version (${NODE_VER})' "$BUILD_SCRIPT" || fail "build script must reject Alpine apk version mismatch"
 grep -Fq 'cross mode (glibc binary with patched ELF interpreter) is forbidden' "$BUILD_SCRIPT" || fail "build script must forbid fake glibc cross mode"

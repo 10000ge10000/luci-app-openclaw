@@ -115,7 +115,13 @@ for (const p of cat.providers || []) {
 }
 for (const q of cat.quick || []) if (!refs.has(q)) err(`quick entry ${q} does not resolve`);
 if ((cat.quick || []).length < 4) err('quick setup should list the common providers');
-for (const [key, list] of Object.entries(cat.models || {})) {
+for (const patch of cat.coreOverrides || []) {
+  for (const v of patch.versions) if (!cat.verifiedWith.includes(v)) err('unknown catalog version ' + v);
+  for (const [ref, model] of Object.entries(patch.defaults)) {
+    if (!refs.has(ref) || (model !== null && !MODEL_ID_RE.test(model))) err('invalid version override ' + ref);
+  }
+}
+for (const [key, list] of [cat, ...(cat.coreOverrides || [])].flatMap(c => Object.entries(c.models || {}))) {
   if (!Array.isArray(list)) { err(`models.${key} must be an array`); continue; }
   const seen = new Set();
   for (const m of list) {
