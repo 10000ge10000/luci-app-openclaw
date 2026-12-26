@@ -47,4 +47,6 @@ if grep -Fq 'v1_tarball' "$ENV_SCRIPT"; then
 	fail "installer should not auto-fallback from current Node.js to legacy tarball"
 fi
 
+grep -Fq 'dist/*.tar.xz.sha256' "$REPO_ROOT/.github/workflows/build.yml" || fail "Release 必须包含运行时校验文件"
+grep -Fq 'releases/download/v$OC_PLUGIN_RELEASE' "$ENV_SCRIPT" || fail "ARM64 兜底地址必须跟随插件发行版"
 echo "ok"

@@ -7,7 +7,7 @@ fail() {
 }
 
 grep -q "OC_TESTED_VERSION=\"2026.9.36\"" root/usr/bin/openclaw-env || fail "tested OpenClaw version not pinned"
-grep -q "NODE_VERSION_V2=\"24.22.2\"" root/usr/bin/openclaw-env || fail "default Node.js version not pinned"
+grep -q "NODE_VERSION_V2=\"24.24.0\"" root/usr/bin/openclaw-env || fail "default Node.js version not pinned"
 grep -q "OC_NODE_MIN_VERSION=\"\${OC_NODE_MIN_VERSION:-24.22.1}\"" root/usr/bin/openclaw-env || fail "minimum Node.js version not pinned"
 
 # openclaw-env 里的兜底常量必须与兼容矩阵一致: 默认通道的已验证版本、推荐 Node，

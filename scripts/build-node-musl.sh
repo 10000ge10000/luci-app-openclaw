@@ -4,7 +4,7 @@
 # 在 Alpine ARM64 Docker 容器内运行
 # 
 # 环境变量: 
-#   NODE_VER (目标版本号，如 24.22.2)
+#   NODE_VER (目标版本号，如 24.24.0)
 #   BUILD_MODE (unofficial | apk) - 两种模式都严格产出请求版本
 #   /output (输出目录)
 #

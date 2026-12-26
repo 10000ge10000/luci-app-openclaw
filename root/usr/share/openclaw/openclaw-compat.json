@@ -16,10 +16,10 @@
   ],
   "schema": 1,
   "node": {
-    "recommended": "24.22.2",
+    "recommended": "24.24.0",
     "line": "24 LTS (Krypton)",
-    "source": "https://nodejs.org/dist/index.json 与 https://unofficial-builds.nodejs.org/download/release/index.json (2026-11-01 查询)",
-    "note": "24.22.2 同时满足 2026.3.x 至 2026.10.x 全部版本的 engines.node，因此先升级 Node 再升级/回滚 OpenClaw 都安全。"
+    "source": "https://nodejs.org/dist/index.json 与 https://unofficial-builds.nodejs.org/download/release/index.json (2026-12-26 查询)",
+    "note": "24.24.0 含 2026-12-09 发布的安全修复，满足当前兼容矩阵全部版本的 engines.node。"
   },
   "defaultChannel": "extended-stable",
   "channels": {

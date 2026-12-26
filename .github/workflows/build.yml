@@ -100,7 +100,7 @@ jobs:
           ls -lh dist/
           echo ""
           echo "=== SHA256 checksums ==="
-          sha256sum dist/*.run dist/*.ipk dist/*.tar.xz 2>/dev/null || true
+          (cd dist && sha256sum -c ./*.tar.xz.sha256 && sha256sum *.run *.ipk *.tar.xz | tee SHA256SUMS)
 
       - name: Extract changelog
         id: changelog
@@ -124,6 +124,8 @@ jobs:
             dist/*.run
             dist/*.ipk
             dist/*.tar.xz
+            dist/*.tar.xz.sha256
+            dist/SHA256SUMS
           retention-days: 30
           compression-level: 0
 
@@ -137,6 +139,8 @@ jobs:
             dist/*.run
             dist/*.ipk
             dist/*.tar.xz
+            dist/*.tar.xz.sha256
+            dist/SHA256SUMS
           draft: false
           prerelease: false
           body: |

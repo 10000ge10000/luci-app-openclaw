@@ -183,7 +183,7 @@ done
 # 默认规则取自默认通道已验证版本 (2026.9.36 / 2026.10.9): ">=24.22.1 <25 || >=26.12.1"
 
 # 合法版本
-for v in 24.22.2 24.22.1 24.30.0 26.12.1 27.0.0; do
+for v in 24.24.0 24.22.1 24.30.0 26.12.1 27.0.0; do
 	"$NODE_BIN" "$CONTRACT_JS" validate-node-version "$v" >/dev/null 2>&1 || fail "Node $v must be valid"
 done
 
@@ -543,7 +543,8 @@ case "$1" in
 		;;
 esac
 EOF
-chmod +x "${MOCK_BUILD_DIR}/bin/node"
+printf '#!/bin/sh\necho 11.0.0\n' > "${MOCK_BUILD_DIR}/bin/npm"
+chmod +x "${MOCK_BUILD_DIR}/bin/node" "${MOCK_BUILD_DIR}/bin/npm"
 dd if=/dev/urandom of="${MOCK_BUILD_DIR}/share/icu/dummy.dat" bs=1024 count=5100 2>/dev/null
 
 (cd "$MOCK_TEST_ROOT/build" && tar -cf - "${MOCK_PKG_NAME}" | xz > "$MOCK_TEST_ROOT/valid-node.tar.xz")
@@ -697,11 +698,39 @@ case "\$url" in
 		;;
 esac
 EOF
+mkdir -p "$MOCK_ENV_DIR/node"
+echo 'working' > "$MOCK_ENV_DIR/node/marker"
 set +e
 sh "$HARNESS_DOWNLOADER" >/dev/null 2>&1
 RC_WRONG_ARCH=$?
 set -e
 [ "$RC_WRONG_ARCH" -ne 0 ] || fail "downloader must reject node binary with mismatched process.arch"
+
+[ "$(cat "$MOCK_ENV_DIR/node/marker")" = working ] || fail "架构校验失败不应丢失原运行时"
+# 模拟候选包自检失败、目录切换失败以及切换成功。验证真实的退出码和磁盘状态。
+awk '/^oc_install_node_archive\(\)/,/^\)$/' "$ENV_SCRIPT" > "$MOCK_TEST_ROOT/swap.sh"
+cat >> "$MOCK_TEST_ROOT/swap.sh" <<'EOF'
+ensure_mkdir() { mkdir -p "$1"; }
+log_info() { :; }
+log_error() { :; }
+assert_node_runtime() { return 0; }
+npm_selfcheck() { [ "$CASE" != bad_npm ]; }
+mv() {
+	case "$CASE:$1" in bad_move:*/node-v22.23.2-linux-x64-musl) return 1 ;; esac
+	command mv "$@"
+}
+oc_install_node_archive "$1" 22.23.2 linux-x64 musl
+EOF
+for value in bad_npm bad_move ok; do
+	rc=0
+	CASE="$value" NODE_BASE="$MOCK_ENV_DIR/node" sh "$MOCK_TEST_ROOT/swap.sh" "$MOCK_TEST_ROOT/valid-node.tar.xz" >/dev/null || rc=$?
+	if [ "$value" = ok ]; then
+		[ "$rc" = 0 ] && [ -x "$MOCK_ENV_DIR/node/bin/node" ] && [ ! -e "$MOCK_ENV_DIR/node/marker" ] || fail "有效候选未切换"
+	else
+		[ "$rc" != 0 ] && [ "$(cat "$MOCK_ENV_DIR/node/marker")" = working ] || fail "切换失败时旧 Node 未保留 ($value)"
+	fi
+	[ -z "$(find "$MOCK_ENV_DIR" -name '.node-stage.*' -print)" ] || fail "遗留临时 Node 目录"
+done
 
 # ── 11. 安装/升级 npm 参数契约、预检回滚与状态保持行为测试 ──
 grep -q -- "--ignore-scripts --omit=optional" "$ENV_SCRIPT" || fail "openclaw-env must enforce both --ignore-scripts and --omit=optional"
@@ -1256,9 +1285,9 @@ grep -q -- "--ignore-scripts" "$MOCK_PRESERVE_ARGS" || fail "upgrade_openclaw mu
 grep -q -- "--omit=optional" "$MOCK_PRESERVE_ARGS" || fail "upgrade_openclaw must enforce --omit=optional"
 
 # ── 12. 构建脚本与发布工作流版本与架构一致性 ──
-grep -q 'NODE_VERSION_V2="24.22.2"' "$ENV_SCRIPT" || fail "NODE_VERSION_V2 must be pinned to 24.22.2"
+grep -q 'NODE_VERSION_V2="24.24.0"' "$ENV_SCRIPT" || fail "NODE_VERSION_V2 must be pinned to 24.24.0"
 grep -q 'OC_TESTED_VERSION="2026.9.36"' "$ENV_SCRIPT" || fail "OC_TESTED_VERSION must be pinned to 2026.9.36"
-grep -q 'node-v24.22.2-linux-arm64-musl.tar.xz' "$WORKFLOW" || fail "workflow must produce node-v24.22.2-linux-arm64-musl.tar.xz"
+grep -q 'node-v24.24.0-linux-arm64-musl.tar.xz' "$WORKFLOW" || fail "workflow must produce node-v24.24.0-linux-arm64-musl.tar.xz"
 grep -Fq 'Actual Alpine Node.js version (${ACTUAL_VER}) does not match requested version (${NODE_VER})' "$BUILD_SCRIPT" || fail "build script must reject Alpine apk version mismatch"
 grep -Fq 'cross mode (glibc binary with patched ELF interpreter) is forbidden' "$BUILD_SCRIPT" || fail "build script must forbid fake glibc cross mode"
 
@@ -1288,11 +1317,11 @@ nr_run() { # <node 版本> <find_oc_entry 结果>
 }
 printf '{ "engines": { "node": ">=22.22.3 <23 || >=24.15.0 <25 || >=25.9.0" } }\n' > "$NR_DIR/pkg/package.json"
 nr_run 22.23.2 "$NR_DIR/pkg/openclaw.mjs" || fail "Node 22 + installed legacy OpenClaw must pass (its engines allow it)"
-nr_run 24.22.2 "$NR_DIR/pkg/openclaw.mjs" || fail "Node 24 + installed legacy OpenClaw must pass"
+nr_run 24.24.0 "$NR_DIR/pkg/openclaw.mjs" || fail "Node 24 + installed legacy OpenClaw must pass"
 if nr_run 22.19.0 "$NR_DIR/pkg/openclaw.mjs"; then fail "Node below the installed package engines must be rejected"; fi
 printf '{ "engines": { "node": ">=24.22.1 <25 || >=26.12.1" } }\n' > "$NR_DIR/pkg/package.json"
 if nr_run 22.23.2 "$NR_DIR/pkg/openclaw.mjs"; then fail "Node 22 + current OpenClaw must be rejected"; fi
-nr_run 24.22.2 "$NR_DIR/pkg/openclaw.mjs" || fail "Node 24 + current OpenClaw must pass"
+nr_run 24.24.0 "$NR_DIR/pkg/openclaw.mjs" || fail "Node 24 + current OpenClaw must pass"
 if nr_run 22.23.2 ""; then fail "without an installed package the default minimum must apply"; fi
 printf '{ "engines": { "node": ">=18.0.0" } }\n' > "$NR_DIR/pkg/package.json"
 if nr_run 20.0.0 "$NR_DIR/pkg/openclaw.mjs"; then fail "a package with lax engines must not lower the supported floor"; fi

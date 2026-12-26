@@ -16,9 +16,9 @@
 set -e
 
 # ── Node.js 版本策略 ──
-# 24.22.2 (24 LTS) 同时满足 OpenClaw 2026.3.x ~ 2026.10.x 全部 engines.node，
+# 24.24.0 (24 LTS) 同时满足 OpenClaw 2026.3.x ~ 2026.10.x 全部 engines.node，
 # 因此升级时先换 Node、回滚到旧版 OpenClaw 时也无需降级 Node。
-NODE_VERSION_V2="24.22.2"
+NODE_VERSION_V2="24.24.0"
 # 默认使用 V2 版本 (可通过 NODE_VERSION 环境变量覆盖)
 NODE_VERSION="${NODE_VERSION:-${NODE_VERSION_V2}}"
 # 默认通道 (extended-stable) 的已验证版本，需与 openclaw-compat.json 保持一致 (测试会校验)
@@ -130,6 +130,11 @@ NODE_MIRROR_CN="https://npmmirror.com/mirrors/node"
 NODE_MUSL_MIRROR="https://unofficial-builds.nodejs.org/download/release"
 # 项目自托管 musl Node.js 兜底资产
 NODE_SELF_HOST="https://github.com/10000ge10000/luci-app-openclaw/releases/download/node-bins"
+# 每次插件 Release 都上传 ARM64 归档和 .sha256。独立 node-bins 发布可能落后。
+OC_PLUGIN_RELEASE=$(cat /usr/share/openclaw/VERSION 2>/dev/null || true)
+if printf '%s\n' "$OC_PLUGIN_RELEASE" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+	NODE_SELF_HOST="https://github.com/10000ge10000/luci-app-openclaw/releases/download/v$OC_PLUGIN_RELEASE"
+fi
 
 OC_PACKAGE_CONTRACT="/usr/share/openclaw/openclaw-package-contract.js"
 if [ ! -f "$OC_PACKAGE_CONTRACT" ]; then
@@ -402,7 +407,7 @@ verify_node_tarball() {
 	actual=$(oc_sum256 "$file") || { log_error "无可用 sha256 工具，无法校验文件哈希"; return 1; }
 
 	local expected=""
-	if [ "${mirror_url#*node-bins}" != "$mirror_url" ]; then
+	if [ "${mirror_url#"$NODE_SELF_HOST"/}" != "$mirror_url" ]; then
 		# 自托管 Release 资产: 下载 .sha256 边车文件
 		local fetch_sidecar=0
 		if command -v curl >/dev/null 2>&1; then
@@ -634,8 +639,12 @@ download_node() {
 
 		# x64 与 arm64 musl 均优先官方/社区 unofficial-builds，其次 npmmirror，最后 fallback 到项目自托管资产
 		mirror_list="${NODE_MUSL_MIRROR}/v${node_ver}/${musl_tarball}"
+		# 官方 x64 musl 包与社区版是不同构建，各自按同源清单校验。
+		[ "$node_arch" != linux-x64 ] || mirror_list="$mirror_list ${NODE_MIRROR:-https://nodejs.org/dist}/v${node_ver}/${musl_tarball}"
 		mirror_list="$mirror_list ${NODE_MIRROR_CN}/v${node_ver}/${musl_tarball}"
-		mirror_list="$mirror_list ${NODE_SELF_HOST}/${musl_tarball}"
+		if [ "$node_arch" = linux-arm64 ]; then
+			mirror_list="$mirror_list ${NODE_SELF_HOST}/${musl_tarball}"
+		fi
 	else
 		echo ""
 		echo "=== 下载 Node.js v${node_ver} (${node_arch}, glibc) ==="
@@ -705,71 +714,74 @@ download_node() {
 		return 1 2>/dev/null || exit 1
 	fi
 
-	# 解压
-	echo "  正在解压到 ${NODE_BASE}..."
-	# 先解压到临时目录并确认完整，再替换 NODE_BASE。
-	# 这样即使 tar/xz 缺失或压缩包损坏，也不会删除已有 Node.js。
-	local tmp_extract="${dl_tmp_dir}/extract"
-	rm -rf "$tmp_extract" 2>/dev/null
-	ensure_mkdir "$tmp_extract"
-	if ! tar xf "$tmp_file" -C "$tmp_extract" 2>/dev/null; then
-		log_error "Node.js 解压失败，请确认已安装 GNU tar（opkg install tar 或 apk add tar）且下载文件完整"
-		rm -rf "$dl_tmp_dir" 2>/dev/null || true
-		return 1 2>/dev/null || exit 1
-	fi
-	# 找顶层目录 (node-vX.X.X-linux-xxx)
-	local top_dir
-	top_dir=$(ls "$tmp_extract" 2>/dev/null | head -1)
-	if [ -z "$top_dir" ] || [ ! -d "$tmp_extract/$top_dir" ]; then
-		log_error "解压后未找到顶层目录，安装失败"
-		rm -rf "$dl_tmp_dir" 2>/dev/null || true
-		return 1 2>/dev/null || exit 1
-	fi
-
-	# 校验解压出的产物名称是否与请求版本及架构精确一致
-	local expected_top="node-v${node_ver}-${node_arch}"
-	[ "$libc_type" = "musl" ] && expected_top="node-v${node_ver}-${node_arch}-musl"
-	if [ "$top_dir" != "$expected_top" ]; then
-		log_error "构建产物顶层目录名称不符: 期望 ${expected_top}, 实际 ${top_dir}"
-		rm -rf "$dl_tmp_dir" 2>/dev/null || true
-		return 1 2>/dev/null || exit 1
-	fi
-
-	# OverlayFS 兼容: rm -rf 后可能因 whiteout 导致 mkdir 失败
-	# 只有在临时目录已解压成功后才替换正式 Node 目录。
-	rm -rf "$NODE_BASE" 2>/dev/null
-	if [ -d /overlay/upper ]; then
-		rm -rf "/overlay/upper${NODE_BASE}" 2>/dev/null
-	fi
-	ensure_mkdir "$NODE_BASE"
-	cp -a "$tmp_extract/$top_dir/." "$NODE_BASE/"
+	# 先解压到临时目录并确认完整，再替换 NODE_BASE。候选目录和正式目录
+	# 必须在同一文件系统，避免跨设备复制失败时伤到仍可使用的运行时。
+	local rc=0
+	oc_install_node_archive "$tmp_file" "$node_ver" "$node_arch" "$libc_type" || rc=$?
 	rm -rf "$dl_tmp_dir" 2>/dev/null || true
-
-	# 验证
-	if [ -x "$NODE_BIN" ]; then
-		local installed_ver
-		installed_ver=$("$NODE_BIN" --version 2>/dev/null | sed 's/^v//' || echo "unknown")
-		if [ "$installed_ver" != "$node_ver" ]; then
-			log_error "Node.js 安装版本不匹配: 期望 v${node_ver}, 实际 v${installed_ver}"
-			return 1 2>/dev/null || exit 1
-		fi
-
-		local installed_arch
-		installed_arch=$("$NODE_BIN" -p "process.arch" 2>/dev/null || echo "unknown")
-		local expected_arch="x64"
-		[ "$node_arch" = "linux-arm64" ] && expected_arch="arm64"
-		if [ "$installed_arch" != "$expected_arch" ]; then
-			log_error "Node.js 架构不匹配: 期望 ${expected_arch}, 实际 ${installed_arch}"
-			return 1 2>/dev/null || exit 1
-		fi
-
-		log_info "Node.js v${installed_ver} (${installed_arch}) 安装成功"
-		assert_node_runtime
-	else
-		log_error "Node.js 安装验证失败: ${NODE_BIN} 不可执行"
-		return 1 2>/dev/null || exit 1
-	fi
+	return "$rc"
 }
+
+oc_install_node_archive() (
+	local archive="$1" version="$2" arch="$3" libc="$4"
+	local parent="${NODE_BASE%/*}" stage candidate expected_arch="x64" ready=0
+	if [ -L "$NODE_BASE" ]; then
+		log_error "Node 目录为符号链接，已取消自动替换，请核对实际安装路径"
+		exit 1
+	fi
+	ensure_mkdir "$parent" || exit 1
+	stage=$(mktemp -d "$parent/.node-stage.XXXXXX") || { log_error "无法创建 Node 临时目录，请检查空间和权限"; exit 1; }
+	# 如果第二次改名失败或收到终止信号，优先恢复原目录。恢复失败时保留原件。
+	trap '
+		rc=$?
+		if [ "$ready" != 1 ] && [ -d "$stage/previous" ]; then
+			if [ -e "$NODE_BASE" ] || ! mv "$stage/previous" "$NODE_BASE"; then
+				log_error "无法自动恢复，旧 Node.js 保留于 $stage/previous"
+				exit 1
+			fi
+		fi
+		rm -rf "$stage" 2>/dev/null || true
+		exit "$rc"
+	' EXIT
+	trap 'exit 1' INT TERM HUP
+	candidate="$stage/node-v$version-$arch"
+	[ "$libc" != musl ] || candidate="$candidate-musl"
+	[ "$arch" != linux-arm64 ] || expected_arch=arm64
+	echo "  正在安装分区校验 Node.js 候选运行时..."
+	if ! tar xf "$archive" -C "$stage" 2>/dev/null; then
+		log_error "解压失败，原运行时未改动。请检查剩余空间、GNU tar 和 xz"
+		exit 1
+	fi
+	if [ ! -x "$candidate/bin/node" ] || [ -L "$candidate" ]; then
+		log_error "未找到与目标平台匹配的 Node.js 运行时"
+		exit 1
+	fi
+	(
+		NODE_BASE="$candidate"
+		NODE_BIN="$candidate/bin/node"
+		NPM_BIN="$candidate/bin/npm"
+		export PATH="$candidate/bin:$PATH" NODE_ICU_DATA="$candidate/share/icu"
+		if [ "$("$NODE_BIN" --version 2>/dev/null)" != "v$version" ]; then
+			log_error "Node.js 版本不符或无法执行，期望 v$version，请检查依赖与分区执行权限"
+			exit 1
+		fi
+		if [ "$("$NODE_BIN" -p process.arch 2>/dev/null)" != "$expected_arch" ]; then
+			log_error "Node.js 架构不匹配，期望 $expected_arch"
+			exit 1
+		fi
+		assert_node_runtime || exit 1
+		if ! npm_selfcheck; then
+			log_error "新运行时的 npm 自检失败，已保留原版本"
+			exit 1
+		fi
+	) || exit 1
+	if [ -e "$NODE_BASE" ]; then
+		mv "$NODE_BASE" "$stage/previous" || { log_error "无法移动旧 Node.js 目录"; exit 1; }
+	fi
+	mv "$candidate" "$NODE_BASE" || { log_error "无法切换至新 Node.js，正在恢复原版本"; exit 1; }
+	ready=1
+	log_info "Node.js v$version ($expected_arch) 安装成功"
+)
 
 install_pnpm() {
 	echo ""
