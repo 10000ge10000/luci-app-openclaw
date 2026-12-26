@@ -50,7 +50,30 @@ assert(reads == 4)
 -- 不允许路径别名和目录内部的挂载点进入删除步骤。
 settings.install_path = "/mnt/usb"
 local actual = "/mnt/else/openclaw"
-nixio = { fs = { realpath = function() return actual end } }
+nixio = { fs = { realpath = function() return actual end, dir = function() return nil end } }
+local jobs = require "openclaw.jobs"
+local called = {}
+jobs.running = function() return false end
+jobs.start = function(name, command) called[#called + 1] = {name, command}; return true end
+form = { action = "setup", install_path = "/mnt/../opt", channel = "latest" }
+controller.action_service_ctl()
+assert(response.status == "error" and #called == 0)
+form.install_path = "/mnt/usb/openclaw"
+controller.action_service_ctl()
+assert(response.status == "ok" and called[1][1] == "setup")
+assert(called[1][2]:find("install_path='/mnt/usb'", 1, true))
+form = { action = "upgrade", version = "stable" }
+controller.action_service_ctl()
+assert(called[2][2]:find("/usr/bin/openclaw-env upgrade", 1, true))
+form = { version = "2.3.9" }
+controller.action_plugin_upgrade()
+assert(response.status == "ok" and called[3][1] == "plugin")
+jobs.running = function() return true end
+controller.action_plugin_upgrade()
+assert(response.status == "error" and #called == 3)
+controller.action_uninstall()
+assert(response.status == "error" and response.message:find("升级"))
+jobs.running = function() return false end
 controller.action_uninstall()
 assert(response.status == "error" and response.message:find("符号链接"))
 actual = "/mnt/usb/openclaw"

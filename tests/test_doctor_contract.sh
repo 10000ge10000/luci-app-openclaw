@@ -28,7 +28,7 @@ printf '%s' "$doctor_api" | grep -Fq '/data/.openclaw/.doctor_ran_version' || fa
 printf '%s' "$doctor_api" | grep -Fq '/etc/init.d/openclaw restart' || fail "fix must restart through init.d"
 grep -Fq 'local version_marker="${OC_DATA}/.openclaw/.doctor_ran_version"' "$INITD" || fail "init.d marker path changed; update the doctor fix endpoint"
 printf '%s' "$doctor_api" | grep -Fq 'DOCTOR_BUSY' || fail "fix must refuse while setup/upgrade is running"
-printf '%s' "$doctor_api" | grep -Fq 'pid_file_alive("/tmp/openclaw-setup.pid")' || fail "fix must check the setup/upgrade job"
+grep -Fq 'if jobs.running() then' "$CONTROLLER" || fail "fix must check the setup/upgrade job"
 
 grep -Fq 'onclick="ocDoctorRun()" id="btn-doctor"' "$BASIC" || fail "basic page must provide the doctor button"
 fix_fn=$(grep -F "'function ocDoctorFix(){'" -A3 "$BASIC")
