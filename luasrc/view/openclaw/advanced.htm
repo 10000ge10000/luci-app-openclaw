@@ -6,7 +6,7 @@
 <%
 local uci = require "luci.model.uci".cursor()
 local pty_port = uci:get("openclaw", "main", "pty_port") or "18793"
-local pty_token = uci:get("openclaw", "main", "pty_token") or ""
+if not pty_port:match("^%d+$") or tonumber(pty_port) < 1 or tonumber(pty_port) > 65535 then pty_port = "18793" end
 %>
 
 <style type="text/css">
@@ -117,7 +117,6 @@ local pty_token = uci:get("openclaw", "main", "pty_token") or ""
 //<![CDATA[
 (function() {
 	var ptyPort = '<%=pty_port%>';
-	var ptyToken = '<%=pty_token%>';
 	var statusUrl = '<%=luci.dispatcher.build_url("admin", "services", "openclaw", "status_api")%>';
 	var tokenUrl = '<%=luci.dispatcher.build_url("admin", "services", "openclaw", "get_token")%>';
 	// get_token 返回凭据，已改为 post()，需带 CSRF token
@@ -130,11 +129,39 @@ local pty_token = uci:get("openclaw", "main", "pty_token") or ""
 
 	var host = window.location.hostname;
 	if (addrEl) addrEl.textContent = host + ':' + ptyPort;
-	var targetUrl = 'http://' + host + ':' + ptyPort + '/';
-	if (ptyToken) {
-		targetUrl += '?pty_token=' + encodeURIComponent(ptyToken);
+	var targetUrl = '', terminalOrigin = '';
+	if (openBtn) openBtn.style.display = 'none';
+
+	function requestTerminalToken(done) {
+		(new XHR()).post(tokenUrl, { token: ocCsrfToken, purpose: 'pty' }, function(tx) {
+			var value = '';
+			try { value = JSON.parse(tx.responseText).pty_token || ''; } catch(e) {}
+			if (!value) {
+				if (statusTextEl) statusTextEl.textContent = '终端认证信息不可用';
+				loading.textContent = '请检查登录状态和配置终端凭据，再刷新本页。';
+				return;
+			}
+			done(value);
+		});
 	}
-	if (openBtn) openBtn.href = targetUrl;
+
+	function openTerminal(d) {
+		if (!/^\d+$/.test(d.pty_port) || +d.pty_port < 1 || +d.pty_port > 65535) {
+			loading.textContent = '配置终端端口无效。';
+			return;
+		}
+		ptyPort = String(d.pty_port);
+		if (addrEl) addrEl.textContent = host + ':' + ptyPort;
+		terminalOrigin = new URL('http://' + host + ':' + ptyPort + '/').origin;
+		requestTerminalToken(function(value) {
+			targetUrl = terminalOrigin + '/#pty_token=' + encodeURIComponent(value);
+			if (openBtn) {
+				openBtn.href = targetUrl;
+				openBtn.style.display = '';
+			}
+			showIframe();
+		});
+	}
 
 	var devicesListUrl = '<%=luci.dispatcher.build_url("admin", "services", "openclaw", "devices_list")%>';
 	var devicesApproveUrl = '<%=luci.dispatcher.build_url("admin", "services", "openclaw", "devices_approve")%>';
@@ -260,7 +287,7 @@ local pty_token = uci:get("openclaw", "main", "pty_token") or ""
 					loading.textContent = d.pty_conflict ? '配置终端端口被其他程序占用。' : '无法核实配置终端的监听进程。';
 				} else if (d.pty_running) {
 					if (statusTextEl) statusTextEl.innerHTML = '<span style="color:#1a7f37;">● 运行中</span>';
-					showIframe();
+					openTerminal(d);
 				} else {
 					if (statusTextEl) statusTextEl.innerHTML = '<span style="color:#cf222e;">● 未运行</span>';
 					loading.innerHTML = '<div style="text-align:center;padding:24px;color:#cf222e;">❌ 配置终端未运行<br/>' +
@@ -325,26 +352,15 @@ local pty_token = uci:get("openclaw", "main", "pty_token") or ""
 		}
 	}
 
-	// 监听 iframe 终端组件的 token 请求，支持重载后自动补充认证凭据
+	// 只有已核实的终端窗口可以请求刷新凭据。异步回调再次确认窗口归属。
 	window.addEventListener('message', function(ev) {
-		if (ev.data && ev.data.type === 'openclaw_request_token') {
-			var srcWin = ev.source;
-			if (ptyToken) {
-				if (srcWin) {
-					try { srcWin.postMessage({ type: 'openclaw_token', pty_token: ptyToken }, '*'); } catch(e) {}
-				}
-			} else {
-				(new XHR()).post(tokenUrl, { token: ocCsrfToken }, function(tx) {
-					try {
-						var td = JSON.parse(tx.responseText);
-						ptyToken = td.pty_token || '';
-						if (ptyToken && srcWin) {
-							srcWin.postMessage({ type: 'openclaw_token', pty_token: ptyToken }, '*');
-						}
-					} catch(e) {}
-				});
-			}
-		}
+		if (!ev.data || ev.data.type !== 'openclaw_request_token') return;
+		var iframe = document.getElementById('oc-terminal-iframe');
+		if (!iframe || !terminalOrigin || ev.origin !== terminalOrigin || ev.source !== iframe.contentWindow) return;
+		requestTerminalToken(function(value) {
+			if (ev.source !== iframe.contentWindow || ev.origin !== terminalOrigin) return;
+			ev.source.postMessage({ type: 'openclaw_token', pty_token: value }, terminalOrigin);
+		});
 	});
 
 	checkAndLoadTerminal();

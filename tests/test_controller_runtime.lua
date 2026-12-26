@@ -47,6 +47,17 @@ check_token("")
 settings.install_path = "relative"
 check_token("")
 assert(reads == 4)
+settings.token = "gateway-fixture"
+form.purpose = "gateway"
+controller.action_get_token()
+assert(response.token == settings.token and response.pty_token == nil)
+form.purpose = "pty"
+controller.action_get_token()
+assert(response.pty_token == settings.pty_token and response.token == nil)
+form.purpose = "other"
+controller.action_get_token()
+assert(response.token == nil and response.pty_token == nil)
+form.purpose = nil
 -- 不允许路径别名和目录内部的挂载点进入删除步骤。
 settings.install_path = "/mnt/usb"
 local actual = "/mnt/else/openclaw"

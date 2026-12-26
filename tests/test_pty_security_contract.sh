@@ -83,4 +83,44 @@ grep -Fq 'ws = null;' "$PAGE" \
 grep -Fq 'oc_pty_token' "$PTY" \
 	|| fail "web-pty.js must support oc_pty_token cookie fallback for seamless page reloads"
 
+# 只有状态确认后的终端能获得对应凭据，页面加载不把凭据放到请求参数中。
+ADVANCED="$REPO_ROOT/luasrc/view/openclaw/advanced.htm"
+grep -Fq 'if (!currentToken ||' "$PTY" || fail "未配置 PTY 凭据时不能建立终端会话"
+grep -Fq 'ev.source !== window.parent' "$PAGE" || fail "子页面必须确认消息来源"
+grep -Fq "fragment.delete('pty_token')" "$PAGE" || fail "须清除片段中的 PTY 凭据"
+node - "$ADVANCED" <<'JS'
+const fs = require('node:fs'), assert = require('node:assert/strict'), vm = require('node:vm');
+const code = fs.readFileSync(process.argv[2], 'utf8').split('//<![CDATA[')[1].split('//]]>')[0]
+  .replace(/<%=pty_port%>/g,'18793').replace(/<%=[^%]*%>/g, '');
+function load(status) {
+  const els = {}, seen = [], listeners = {};
+  const fake = () => ({ style:{}, addEventListener(){}, setAttribute(){}, appendChild(o){els[o.id]=o;}, contentWindow:{postMessage(msg,url){seen.push(url);}} });
+  const get = k => (els[k] ??= fake());
+  const document = {getElementById:get, createElement:fake};
+  const location = {protocol:'http:',hostname:'router.test'};
+  const window = {location,addEventListener(k,f){listeners[k]=f;}};
+  class XHR {
+    get(url,args,cb){cb({responseText:JSON.stringify({...status,pty_port:'23459',pending:[],paired:[]})});}
+    post(url,args,cb){seen.push(args.purpose);cb({responseText:JSON.stringify({pty_token:'test value'})});}
+  }
+  vm.runInNewContext(code,{window,document,location,XHR,URL,setTimeout(){},clearTimeout(){}},{timeout:1000});
+  return {els,seen,listeners};
+}
+for(const status of [{},{pty_conflict:true,pty_running:true},{pty_unconfirmed:true,pty_running:true}]) {
+  const page=load(status);
+  assert.equal(page.els['oc-term-open-btn'].href,undefined);
+  assert.deepEqual(page.seen,[]);
+}
+const page=load({pty_running:true});
+const frame=page.els['oc-terminal-iframe'];
+assert.deepEqual(page.seen,['pty']);
+assert.equal(frame.src,'http://router.test:23459/#pty_token=test%20value');
+assert.equal(page.els['oc-term-open-btn'].href,frame.src);
+const req={data:{type:'openclaw_request_token'},origin:'http://router.test:23459',source:frame.contentWindow};
+page.listeners.message({...req,origin:'http://other.test'});
+page.listeners.message({...req,source:{}});
+assert.deepEqual(page.seen,['pty']);
+page.listeners.message(req);
+assert.deepEqual(page.seen,['pty','pty',req.origin]);
+JS
 echo "ok"

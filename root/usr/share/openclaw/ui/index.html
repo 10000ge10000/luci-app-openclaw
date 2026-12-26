@@ -130,7 +130,8 @@
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   // 从 URL 参数或 sessionStorage 读取 PTY token 用于 WebSocket 认证
   const urlParams = new URLSearchParams(location.search);
-  let ptyToken = urlParams.get('pty_token') || '';
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  let ptyToken = fragment.get('pty_token') || urlParams.get('pty_token') || '';
   if (ptyToken) {
     try { sessionStorage.setItem('openclaw_pty_token', ptyToken); } catch(e) {}
   } else {
@@ -143,6 +144,10 @@
     try {
       const clean = new URL(location.href);
       clean.searchParams.delete('pty_token');
+      if (fragment.has('pty_token')) {
+        fragment.delete('pty_token');
+        clean.hash = fragment.toString();
+      }
       history.replaceState(null, '', clean.pathname + (clean.search || '') + clean.hash);
     } catch (e) {}
   }
@@ -194,15 +199,21 @@
   };
 
   // 跨窗口通信: 向父页面 (LuCI) 请求缺失的 token，或接收父页面发送的 token
+  let parentOrigin = '';
+  try {
+    const parent = new URL(document.referrer);
+    if (parent.hostname === location.hostname && ['http:', 'https:'].includes(parent.protocol)) parentOrigin = parent.origin;
+  } catch {}
   function requestParentToken() {
-    if (window.parent && window.parent !== window) {
+    if (parentOrigin && window.parent && window.parent !== window) {
       try {
-        window.parent.postMessage({ type: 'openclaw_request_token' }, '*');
+        window.parent.postMessage({ type: 'openclaw_request_token' }, parentOrigin);
       } catch(e) {}
     }
   }
 
   window.addEventListener('message', function(ev) {
+    if (!parentOrigin || ev.source !== window.parent || ev.origin !== parentOrigin) return;
     if (ev.data && ev.data.type === 'openclaw_token' && ev.data.pty_token) {
       ptyToken = ev.data.pty_token;
       try { sessionStorage.setItem('openclaw_pty_token', ptyToken); } catch(e) {}

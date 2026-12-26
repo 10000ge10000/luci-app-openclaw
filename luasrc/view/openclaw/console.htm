@@ -285,7 +285,7 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 	function checkAndLoad() {
 		updateAddress(gwPort);
 
-		(new XHR()).post(tokenUrl, { token: ocCsrfToken }, function(tx) {
+		(new XHR()).post(tokenUrl, { token: ocCsrfToken, purpose: 'gateway' }, function(tx) {
 			try {
 				var td = JSON.parse(tx.responseText);
 				gwToken = td.token || '';

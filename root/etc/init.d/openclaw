@@ -631,9 +631,12 @@ fi
 local pty_token
 pty_token=$(uci -q get openclaw.main.pty_token || echo "")
 if [ -z "$pty_token" ]; then
-	pty_token=$(head -c 16 /dev/urandom | hexdump -e '16/1 "%02x"' 2>/dev/null || openssl rand -hex 16 2>/dev/null || echo "pty_$(date +%s)")
-	uci set openclaw.main.pty_token="$pty_token"
-	uci commit openclaw 2>/dev/null
+	pty_token=$(openssl rand -hex 24 2>/dev/null) || pty_token=""
+	if [ "${#pty_token}" != 48 ] || ! uci set openclaw.main.pty_token="$pty_token" ||
+		! uci commit openclaw 2>/dev/null; then
+		logger -t openclaw "无法生成或保存配置终端凭据，本次只启动网关。"
+		return 0
+	fi
 fi
 
 procd_open_instance "pty"

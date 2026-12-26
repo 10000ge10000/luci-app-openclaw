@@ -302,7 +302,9 @@ class PtySession {
 
 // ── HTTP 请求处理 ──
 function handleRequest(req, res) {
-  const url = new URL(req.url, `http://${req.headers.host}`);
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); }
+  catch { res.writeHead(400); return res.end('Bad Request'); }
   let fp = url.pathname;
 
   if (req.method === 'OPTIONS') {
@@ -319,10 +321,10 @@ function handleRequest(req, res) {
   const fullPath = path.join(UI_DIR, fp);
   if (!fullPath.startsWith(UI_DIR)) { res.writeHead(403); return res.end('Forbidden'); }
 
-  // 如果请求 URL 带有 pty_token，写入 SameSite=Lax Cookie 以支持后续刷新/重启恢复
+  // 兼容旧版链接，仅为已核对的凭据保留 WebSocket 路径上的 Cookie。
   const queryPtyToken = url.searchParams.get('pty_token');
-  const cookieHeader = queryPtyToken
-    ? { 'Set-Cookie': `oc_pty_token=${encodeURIComponent(queryPtyToken)}; Path=/; SameSite=Lax; HttpOnly` }
+  const cookieHeader = queryPtyToken && queryPtyToken === (loadAuthToken() || AUTH_TOKEN)
+    ? { 'Set-Cookie': `oc_pty_token=${encodeURIComponent(queryPtyToken)}; Path=/ws; SameSite=Strict; HttpOnly` }
     : {};
 
   fs.readFile(fullPath, (err, data) => {
@@ -350,21 +352,21 @@ function handleUpgrade(req, socket, head) {
   // 认证: 验证查询参数或 Cookie 中的 token
   // 每次连接时实时读取 UCI token (安装/升级可能重新生成 token)
   const currentToken = loadAuthToken() || AUTH_TOKEN;
-  const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  if (currentToken) {
-    let clientToken = urlObj.searchParams.get('token') || urlObj.searchParams.get('pty_token') || '';
-    if (!clientToken && req.headers.cookie) {
-      const match = req.headers.cookie.match(/(?:^|;\s*)oc_pty_token=([^;]+)/);
-      if (match) {
-        try { clientToken = decodeURIComponent(match[1]); } catch(e) { clientToken = match[1]; }
-      }
+  const urlObj = new URL(req.url, 'http://localhost');
+  const origin = req.headers.origin;
+  const sameOrigin = origin === (req.socket.encrypted ? 'https://' : 'http://') + req.headers.host;
+  let clientToken = urlObj.searchParams.get('token') || urlObj.searchParams.get('pty_token') || '';
+  if (!clientToken && sameOrigin && req.headers.cookie) {
+    const match = req.headers.cookie.match(/(?:^|;\s*)oc_pty_token=([^;]+)/);
+    if (match) {
+      try { clientToken = decodeURIComponent(match[1]); } catch {}
     }
-    if (clientToken !== currentToken) {
-      console.log(`[oc-config] WS auth failed from ${socket.remoteAddress}`);
-      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-      socket.destroy();
-      return;
-    }
+  }
+  if (!currentToken || (origin && !sameOrigin) || clientToken !== currentToken) {
+    console.log('[oc-config] WS auth failed');
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
   }
 
   // 读取初始化命令参数 (如 cmd=wechat)

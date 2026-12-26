@@ -1048,9 +1048,10 @@ end
 function action_get_token()
 	local http = require "luci.http"
 	local uci = require "luci.model.uci".cursor()
+	local purpose = http.formvalue("purpose")
 	local token = uci:get("openclaw", "main", "token") or ""
 	local pty_token = uci:get("openclaw", "main", "pty_token") or ""
-	if token == "" then
+	if token == "" and purpose ~= "pty" then
 		-- 老配置可能只有 JSON。只取网关字段，不能把 Discord 等渠道的同名密钥发给控制台。
 		local base = normalize_install_base(uci:get("openclaw", "main", "install_path"))
 		local config = base and read_core_config(get_path_info(base).config_file)
@@ -1059,7 +1060,11 @@ function action_get_token()
 	end
 	http.header("Cache-Control", "no-store")
 	http.prepare_content("application/json")
-	http.write_json({ token = token, pty_token = pty_token })
+	-- 旧页面没有 purpose，仍兼容其一次性请求。新版页面各自只取得所需字段。
+	if purpose == "pty" then http.write_json({ pty_token = pty_token })
+	elseif purpose == "gateway" then http.write_json({ token = token })
+	elseif not purpose or purpose == "" then http.write_json({ token = token, pty_token = pty_token })
+	else http.write_json({ status = "error" }) end
 end
 
 -- ═══════════════════════════════════════════
