@@ -4,6 +4,28 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [2.4.0] - 2026-12-26
+
+**只更新管理插件，现有核心和 Node.js 会保留。** 这次优先处理了控制台拒绝连接、安装误报依赖缺失，以及启动失败后看不出原因的问题。
+
+### 安装和启动
+
+- [#108](https://github.com/10000ge10000/luci-app-openclaw/issues/108) 修复启动脚本可能返回成功却没把端口和绑定方式写入 `openclaw.json` 的问题。控制台按实际监听情况给出直连或 SSH 隧道入口，隧道和自定义 HTTPS 地址不附带 Token。
+- `.run` 识别 opkg 和 apk，按需补装依赖，复查失败会停止。插件升级保留自定义路径、版本锁定和其他 UCI 选项。LuCI 在线更新执行前核对 GitHub 发布包 SHA256。
+- [#114](https://github.com/10000ge10000/luci-app-openclaw/issues/114) 增加只读命令 `/etc/init.d/openclaw check_exec`，可直接检查服务账号能否运行 Node.js。已在 Kwrt 复现并修正一种触发 127 的目录权限问题，原帖 LEDE 设备仍待复测。
+- 端口被其他进程占用时给出提示。升级时由 procd 判断是否重载配置终端，不再只凭端口或 PID 结束进程。
+
+### 核心、模型和备份
+
+- 默认通道更新为 `2026.11.35`，`latest` 通道为 `2026.12.21`，推荐 Node.js `24.24.0`。升级前请备份并检查安装分区，在线初装至少需要 2 GiB 可用空间，升级核心至少需要 1 GiB，另给备份和插件留空间。
+- [#109](https://github.com/10000ge10000/luci-app-openclaw/issues/109) 新 Node.js 通过架构、版本、Unicode 和 npm 检查后才替换旧版。[#113](https://github.com/10000ge10000/luci-app-openclaw/issues/113) 核心包分块校验，预检只解出清单和两份脚本，降低临时分区占用。
+- 修复新版核心安装微信和部分模型插件时的 npm 来源识别问题。模型菜单按核心版本显示默认值，微信安装后核实运行时渠道是否已加载。
+- [#111](https://github.com/10000ge10000/luci-app-openclaw/issues/111) 备份上传会检查完整长度。恢复前先检查、解压和解析配置，失败时保留原数据。恢复工作区时保留归档里没有的本地文件。
+
+### 实测范围
+
+Kwrt x86_64 真机完成插件升级、重启、LuCI 页面与终端连接验证。OpenWrt 24.10.8 和 25.12.7 在独立根文件系统中验证安装。两版核心在隔离目录启动并通过健康检查。模型配置使用占位凭据，未实测付费请求、微信扫码收发或 ARM64 真机。详见[验收记录](https://github.com/10000ge10000/luci-app-openclaw/blob/v2.4.0/docs/RELEASE_CHECK_2.4.0.md)。
+
 ## [2.3.2] - 2026-12-15
 
 基于 v2.3.1，OpenClaw 默认版本仍为 `2026.9.36`，Node.js 仍为 `24.22.2`。

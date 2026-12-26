@@ -18,26 +18,28 @@
 | 项目 | 要求 |
 |------|------|
 | 架构 | x86_64 或 aarch64 (ARM64) |
-| C 库 | musl（自动检测；离线包仅支持 musl） |
-| 依赖 | luci-compat, luci-base, curl, openssl-util, tar, script-utils |
-| 存储 | **2GB 以上可用空间** |
-| 内存 | 推荐 1GB 及以上 |
+| C 库 | OpenWrt 常用的 musl，本次真机验证为 x86_64 |
+| 依赖 | luci-compat、luci-base、curl、openssl-util、script-utils、tar、libstdcpp6 |
+| 存储 | 在线初装至少空出 **2 GiB**，升级核心至少空出 **1 GiB**。另给备份和插件留空间 |
+| 内存 | 推荐 **2 GiB 以上**，多渠道或同时运行其他服务时建议 4 GiB。LuCI 的 1 GiB 初装检查只判断最低要求 |
 
-**当前适配版本**
+**v2.4.0 适配版本**
 
 | 组件 | 默认版本 | 说明 |
 |------|----------|------|
-| OpenClaw | `2026.9.36` | 默认通道 `extended-stable`（官方长期维护）。也可选 `latest` 通道（当前已验证 `2026.10.9`）或锁定具体版本，见下方「发布通道与版本」 |
-| Node.js | `24.22.2` | 满足上述版本要求的 `>=24.22.1 <25 \|\| >=26.12.1`，也兼容旧版 `2026.9.1`。升级 OpenClaw 时先升级 Node.js；x86_64 与 aarch64 优先从官方、unofficial-builds 及镜像源获取，自托管资产作为兜底；严格校验 `engines.node`，失败即中止 |
-| 微信插件 | `@tencent-weixin/openclaw-weixin@2.4.10` | CLI 使用 `@tencent-weixin/openclaw-weixin-cli@2.1.4` |
+| OpenClaw | `2026.11.35` | 默认 `extended-stable` 通道，`latest` 通道已验证 `2026.12.21`。旧版可继续锁定 |
+| Node.js | `24.24.0` | 包含 [Node.js 12 月安全更新](https://nodejs.org/en/blog/release/v24.24.0)，兼容矩阵内的新旧核心 |
+| 微信插件 | `@tencent-weixin/openclaw-weixin` | 当前安装版本 `2.4.10`，以运行时渠道加载结果判断安装是否成功 |
+
+**单独升级 LuCI 插件会保留已有 Node.js 和 OpenClaw 核心。** 想升级核心，请先下载一份「配置 + 状态数据」备份，再点「检测升级」。[本版验收记录](docs/RELEASE_CHECK_2.4.0.md)列出了测试环境、结果和未验证的场景。
 
 ### 运行时与架构说明
 
-- **x86_64 / aarch64 (musl)**：Node.js v24.22.2 优先通过上游 [unofficial-builds](https://unofficial-builds.nodejs.org/) 及 npmmirror 镜像源获取，安装时自动下载并强校验 `SHASUMS256.txt`。依赖只有系统 musl 和 `libgcc`。Release 中的 `node-bins` 资产是同一文件的兜底镜像，由 `.github/workflows/build-node-musl.yml` 校验哈希后原样转发。
+musl 设备优先下载 [unofficial-builds](https://unofficial-builds.nodejs.org/) 的 Node.js 构建。x86_64 还可使用 Node.js 发布站的 musl 包，ARM64 可以从与管理插件同版本的 Release 下载备用包。下载后按对应来源的 SHA256 校验，安装器会在切换前检查架构、版本、Unicode 和 npm。
 
 ### 发布通道与版本
 
-插件把「上游已发布」和「本插件已验证」分开记录。上游版本通过 npm dist-tags 实时查询；已验证版本写在 `openclaw-compat.json`，包含 `engines`、生命周期脚本和 tarball `integrity`，安装时逐项比对。
+插件把「上游已发布」和「本插件已验证」分开记录。上游版本通过 npm dist-tags 实时查询。已验证版本写在 `openclaw-compat.json`，包含 `engines`、生命周期脚本和 tarball `integrity`，安装时逐项比对。
 
 | 选项 | 安装什么 |
 |------|----------|
@@ -46,7 +48,7 @@
 | 锁定版本 | 指定版本，配置项 `openclaw.main.pin_version` |
 | 允许安装未验证版本 | 上游最新版或矩阵外的锁定版本。生命周期脚本必须与已验证版本一致，否则仍会拒绝。兼容性由你自行承担 |
 
-上游有更新但插件还没验证时，「检测升级」只提示，不会自动安装。在 LuCI 基本设置里选择，或使用命令行：
+上游有更新但插件还没验证时，「检测升级」只提示，不会自动安装。可以在 LuCI 基本设置里选择通道，也可以在以下命令中选择一条执行。
 
 ```bash
 OC_CHANNEL=latest openclaw-env upgrade
@@ -60,22 +62,26 @@ OC_CHANNEL=latest OC_ALLOW_UNVERIFIED=1 openclaw-env upgrade
 
 ### 方式一：.run 自解压包（推荐）
 
-无需 SDK，适用于已安装好的系统。
+到 [Releases](https://github.com/10000ge10000/luci-app-openclaw/releases/latest) 下载同一版本的 `.run` 和 `SHA256SUMS`，上传到路由器的 `/tmp`。下面以 v2.4.0 为例。
 
-```bash
-# 下载最新版本（自动获取版本号）
-VER=$(curl -sI "https://github.com/10000ge10000/luci-app-openclaw/releases/latest" 2>/dev/null | grep -i "location:" | sed 's/.*tag\/v\{0,1\}//' | tr -d '\r\n')
-wget "https://github.com/10000ge10000/luci-app-openclaw/releases/download/v${VER}/luci-app-openclaw_${VER}.run"
-sh "luci-app-openclaw_${VER}.run"
+```sh
+cd /tmp
+grep '  luci-app-openclaw_2\.4\.0\.run$' SHA256SUMS | sha256sum -c - &&
+  sh luci-app-openclaw_2.4.0.run
 ```
 
-### 方式二：.ipk 安装
+- **opkg 固件**由 opkg 安装内嵌的 `.ipk`。如果看到 `resolve_conffiles`，检查它是否说明原配置已保留，新版默认配置写到了 `/etc/config/openclaw-opkg`。
+- **apk 固件**由 apk 安装所需依赖，再由 `.run` 写入管理插件文件。插件本身没有注册为原生 `.apk` 包。后续仍用 `.run` 更新。
+- 安装器先查本地依赖，只在缺包时尝试联网补装。补装失败会停止，请检查软件源、架构和空间。安装成功后刷新 LuCI，进入「服务 → OpenClaw」。
 
-```bash
-# 下载最新版本（自动获取版本号）
-VER=$(curl -sI "https://github.com/10000ge10000/luci-app-openclaw/releases/latest" 2>/dev/null | grep -i "location:" | sed 's/.*tag\/v\{0,1\}//' | tr -d '\r\n')
-wget "https://github.com/10000ge10000/luci-app-openclaw/releases/download/v${VER}/luci-app-openclaw_${VER}-1_all.ipk"
-opkg install "luci-app-openclaw_${VER}-1_all.ipk"
+### 方式二：.ipk 安装（仅 opkg 固件）
+
+在同一份 Release 下载 `.ipk` 和 `SHA256SUMS`，放入 `/tmp`。如果尚未安装依赖，请先更新软件包索引，或改用上面的 `.run`。
+
+```sh
+cd /tmp
+grep '  luci-app-openclaw_2\.4\.0-1_all\.ipk$' SHA256SUMS | sha256sum -c - &&
+  opkg install ./luci-app-openclaw_2.4.0-1_all.ipk
 ```
 
 ### 方式三：集成到固件编译
@@ -132,23 +138,26 @@ openclaw-env setup
 
 实际运行目录会固定展开为 `/mnt/data/openclaw`。如果误填 `/mnt/data/openclaw`，插件会自动规范化为 `/mnt/data`，不会再拼成 `/mnt/data/openclaw/openclaw`。
 
-安装前会执行写入探针；如果 overlay 已满、只读或外置盘未正确挂载，安装会在下载前失败并给出明确日志。
+安装前请用 `df -h /mnt/data` 确认外置盘已挂载，避免写到根分区。插件会检测路径能否写入和所在分区的可用空间。仅修改安装路径不会迁移原来的数据。
 
 ## 预放置安装（安装时整机重启的设备）
 
-部分采用厂商闭源内核的固件（例如 #113 中 IPQ60xx + Kwrt 的京东云亚瑟）在短时间内大量写盘时会被硬件看门狗复位。在线安装需要下载、解压 Node.js 并安装约 3 万个依赖文件，正好会触发这个问题，表现为安装一半路由器重启。这是内核层面的问题，插件无法从根本上修复。对这类设备，可以在电脑上准备好文件，限速拷贝到路由器，再让插件只做初始化。
+[#113](https://github.com/10000ge10000/luci-app-openclaw/issues/113) 报告了 IPQ60xx 设备在安装过程中整机重启的情况。v2.4.0 减少了预检时的临时文件和内存占用，正式安装依赖时仍要写入大量小文件。如果设备在集中写入时重启，可以在电脑上准备好文件，限速拷贝到路由器，再让插件做初始化。
 
 **1. 选择存储位置**：优先选独立的 ext4 分区（如 eMMC 上的 `/opt`）。不要选 tmpfs 或 overlay。#113 的实测中，USB 盘上的 ext4 因日志和元数据写放大，反而比 eMMC 更容易触发复位。
 
-**2. 在电脑上准备文件**（以 arm64 musl 设备为例，版本与插件默认版本保持一致。`2026.9.36` 解压后约 390MB，请预留足够空间）：
+**2. 在电脑上准备文件**（以 macOS 准备 arm64 musl 包为例，版本与插件默认版本保持一致。测试机上 `2026.11.35` 连同依赖占约 627 MiB，尚未计入 Node.js 和数据目录）：
 
 ```bash
 # Node.js 运行时：musl 设备使用 unofficial-builds 的 musl 构建
-curl -LO https://unofficial-builds.nodejs.org/download/release/v24.22.2/node-v24.22.2-linux-arm64-musl.tar.xz
-tar xJf node-v24.22.2-linux-arm64-musl.tar.xz && mv node-v24.22.2-linux-arm64-musl node
+mirror=https://unofficial-builds.nodejs.org/download/release/v24.24.0
+archive=node-v24.24.0-linux-arm64-musl.tar.xz
+curl -fLO "$mirror/$archive" &&
+  curl -fsSL "$mirror/SHASUMS256.txt" | grep -F "$archive" | shasum -a 256 -c - &&
+  tar xJf "$archive" && mv "${archive%.tar.xz}" node
 
 # OpenClaw 及其依赖：按目标平台解析依赖树
-npm install -g openclaw@2026.9.36 --prefix ./global \
+npm install -g openclaw@2026.11.35 --prefix ./global \
   --os=linux --cpu=arm64 --libc=musl --ignore-scripts --omit=optional
 ```
 
@@ -168,22 +177,24 @@ openclaw-env setup
 
 ## 微信插件依赖
 
-官方插件只声明了核心版本下限，旧插件在新核心上能装上但渠道会反复崩溃，所以每个已验证核心要求的最低插件版本记录在 `openclaw-compat.json` 里。`2026.9.x` 要求 `2.4.9` 及以上，`2026.10.9` 要求 `2.4.10` 及以上。升级核心时会自动收敛，结果见升级报告的 `WECHAT:` 一行。
+官方插件只声明了核心版本下限，旧插件在新核心上能装上但渠道会反复崩溃，所以每个已验证核心要求的最低插件版本记录在 `openclaw-compat.json` 里。`2026.9.x` 要求 `2.4.9` 及以上，`2026.10.9`、`2026.11.35` 和 `2026.12.21` 要求 `2.4.10` 及以上。升级核心时会检查已启用的微信插件，结果见升级报告的 `WECHAT` 一行。
 
 微信渠道安装前会检查：
 
 - `openclaw` 系统用户是否存在，不存在时自动创建
-- `python3` 是否已安装；缺失时会自动执行 `opkg update && opkg install python3-light`
+- `python3` 是否已安装，缺失时通过 opkg 或 apk 安装 `python3-light`
 - npm cache、tmp、OpenClaw 数据目录是否可由 `openclaw` 用户写入
 - 路由器到 `https://ilinkai.weixin.qq.com` 的 TLS/超时状态
-- npm 插件是否已写入 `plugins.installs.openclaw-weixin`、`plugins.allow` 和 `channels.openclaw-weixin.enabled`
+- 官方插件的 npm 安装记录、启用状态和 `plugins inspect --runtime --json` 返回的渠道能力
 - 旧渠道名 `weixin` 会迁移为 `openclaw-weixin`
 
 如自动安装失败，可手动安装：
 
 ```bash
-opkg update
-opkg install python3-light
+# opkg 固件
+opkg update && opkg install python3-light
+# apk 固件
+apk update && apk add python3-light
 ```
 
 微信配对推荐流程：
@@ -230,7 +241,8 @@ LuCI →「配置管理」里的交互式菜单和无 TTY 时的传统 Shell 菜
 - **能查到模型不等于账号有权调用。** 列表只代表上游登记过这个模型，要确认账号能否调用请用连通性测试。它会发出真实请求，可能消耗少量 token。Gateway 运行时走 `models.probe`，不会中断服务。
 - **凭据不写入 `auth-profiles.json`。** 该文件已被上游退役，Key 由官方 CLI 存入 `state/openclaw.sqlite`。Key 通过环境变量或标准输入传递，不进命令行参数，也不显示在菜单输出里。自定义 Provider 的 Key 按上游设计以明文保存在 `openclaw.json` 的 `models.providers` 下，备份文件里也有，请妥善保管。
 - **不会覆盖已有配置。** 新增 Provider 默认保留当前默认模型，已有凭据原地更新。同一 ID 的自定义 Provider 只追加模型，Base URL 不同时拒绝。配置文件损坏时直接中止，原文件不变。
-- **部分 Provider 需要官方插件。** 菜单会先询问，同意后才安装 `@openclaw/*-provider`。
+- **部分 Provider 需要官方插件。** 菜单会先询问，同意后才从 npm 安装与核心版本匹配的 `@openclaw/*-provider`。
+- Vercel AI Gateway 在两个新通道中都需要另选默认模型。保存凭据后，如果没有显示默认模型，请从实时列表中选择或手动输入模型 ID。
 - **OAuth 和设备码登录**（Copilot、Codex、MiniMax）只透传官方流程，维护者没有用真实账号验证过，菜单里有标注。
 
 ## 备份与恢复
@@ -241,7 +253,7 @@ LuCI → 服务 → OpenClaw →「💾 备份/恢复」：
 - **下载**：列表中每份备份都可以下载到电脑保存。备份里有 API Key，请妥善保管。
 - **上传与恢复**：重装或配置损坏后，上传之前下载的 `*-openclaw-backup.tar.gz`（上限 20MB），再在列表中点「恢复」即可。恢复前，当前配置会另存为 `openclaw.json.pre-restore`。
 
-恢复只会写入 OpenClaw 状态目录（如 `/opt/openclaw/data/.openclaw`）。上传的备份不能包含状态目录之外的文件或链接，否则会被拒绝。
+恢复只会写入 OpenClaw 状态目录（如 `/opt/openclaw/data/.openclaw`）。上传的备份不能包含状态目录之外的文件或链接，否则会被拒绝。插件会在停止服务前检查归档、解压到临时目录并解析配置。仅配置恢复不会替换数据库。完整恢复会合并归档文件，并保留归档没有包含的工作区文件。备份可能不包含全部工作区和 npm 依赖，请另存重要工作文件。
 
 ## 诊断与修复
 
@@ -251,9 +263,22 @@ LuCI → 服务 → OpenClaw →「🩺 诊断」：以 openclaw 用户运行 `o
 
 `doctor --lint` 需要较新的 OpenClaw 核心（`2026.9.36` 已验证可用）。核心太旧时页面会提示，可以改用「配置管理」终端菜单里的健康检查。
 
+## 启动失败或退出码 127
+
+在路由器上运行下面两条只读命令。第一条会用 `openclaw` 服务账号实际执行 Node.js，输出架构、逐级目录权限和挂载选项。第二条查看服务状态。
+
+```sh
+/etc/init.d/openclaw check_exec
+/etc/init.d/openclaw status_service
+```
+
+退出码 127 本身不能确定原因。如果提示 `Permission denied`，先检查上级目录能否进入、分区是否带 `noexec`。如果提示文件不存在，请核对安装路径、架构和运行库。反馈时只贴相关报错，隐去账号、私有路径、地址和凭据，不要贴完整配置。
+
 ## 网关只监听本机时打开控制台
 
-绑定模式为 `loopback` 时（`uci get openclaw.main.bind`），网关只监听 `127.0.0.1`，「打开控制台」访问的 `路由器IP:18789` 会被拒绝。「Web 控制台」页会显示 SSH 隧道命令，在电脑上执行后打开 `http://localhost:18790/` 即可。绑定模式以 UCI 为准，每次启动都会写回 `openclaw.json`，直接改 JSON 不会生效。
+「Web 控制台」会按实际监听地址提示。网关只监听 `loopback` 时，局域网不能直接访问路由器的网关端口。请在电脑上执行页面给出的 SSH 隧道命令，保留 SSH 窗口，再打开 `http://127.0.0.1:18790/`。本机隧道和自定义 HTTPS 地址不会自动带上网关 Token。
+
+查看当前管理设置可运行 `uci -q get openclaw.main.bind`。正常启动时，插件会把 UCI 的端口和绑定方式同步到 `openclaw.json`。需要长期变更时请在「配置管理」菜单或 UCI 修改并重启 OpenClaw。只需本机或隧道访问时，可以继续使用 `loopback`。
 
 ## 已知说明
 
