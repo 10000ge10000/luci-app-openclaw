@@ -24,6 +24,12 @@ if oc_node_version_ge 22.19.0 22.22.3; then
 	fail "older minor accepted"
 fi
 
+# CLI 带品牌和构建号时仍须保留补丁后缀。进程退出失败不能被管道吞掉。
+mock_cli_version() { echo 'OpenClaw 2026.7.1-2 (70404)'; }
+mock_cli_failed() { echo '2026.7.1'; return 7; }
+[ "$(oc_cli_version mock_cli_version test)" = "2026.7.1-2" ] || fail "补丁版本被截断"
+if oc_cli_version mock_cli_failed test >/dev/null; then fail "失败的版本查询被判成功"; fi
+
 # 2. 隔离 Mock 环境: 验证全部候选镜像源失败时的失败闭合行为
 TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t 'oc-node-test-XXXXXX' 2>/dev/null || echo "/tmp/oc-node-test-$$")
 mkdir -p "$TMP_DIR"

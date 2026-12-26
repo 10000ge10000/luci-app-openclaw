@@ -771,6 +771,7 @@ EOF
 echo "console.log('2026.9.1');" > "$MOCK_INSTALL_PKG_DIR/openclaw.mjs"
 chmod +x "$MOCK_INSTALL_PKG_DIR/openclaw.mjs"
 awk '/^validate_openclaw_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_INSTALL"
+cat "$REPO_ROOT/root/usr/libexec/openclaw-node.sh" >> "$HARNESS_INSTALL"
 awk '/^install_openclaw\(\)/,/^init_openclaw\(\)/' "$ENV_SCRIPT" | sed '$d' >> "$HARNESS_INSTALL"
 cat >> "$HARNESS_INSTALL" <<EOF
 install_openclaw
@@ -992,6 +993,7 @@ npm_runtime_broken_hint() { :; }
 EOF
 awk '/^validate_openclaw_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_PRESERVE"
 awk '/^execute_openclaw_lifecycle\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_PRESERVE"
+cat "$REPO_ROOT/root/usr/libexec/openclaw-node.sh" >> "$HARNESS_PRESERVE"
 awk '/^install_openclaw\(\)/,/^init_openclaw\(\)/' "$ENV_SCRIPT" | sed '$d' >> "$HARNESS_PRESERVE"
 cat >> "$HARNESS_PRESERVE" <<EOF
 install_openclaw
@@ -1137,6 +1139,7 @@ npm_runtime_broken_hint() { :; }
 EOF
 awk '/^validate_openclaw_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_UPGRADE_PRESERVE"
 awk '/^execute_openclaw_lifecycle\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_UPGRADE_PRESERVE"
+cat "$REPO_ROOT/root/usr/libexec/openclaw-node.sh" >> "$HARNESS_UPGRADE_PRESERVE"
 awk '/^upgrade_openclaw\(\)/,/^do_upgrade\(\)/' "$ENV_SCRIPT" | sed '$d' >> "$HARNESS_UPGRADE_PRESERVE"
 cat >> "$HARNESS_UPGRADE_PRESERVE" <<EOF
 upgrade_openclaw
@@ -1415,6 +1418,7 @@ npm_runtime_broken_hint() { :; }
 EOF
 awk '/^validate_openclaw_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_SE_INSTALL"
 awk '/^execute_openclaw_lifecycle\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_SE_INSTALL"
+cat "$REPO_ROOT/root/usr/libexec/openclaw-node.sh" >> "$HARNESS_SE_INSTALL"
 awk '/^install_openclaw\(\)/,/^init_openclaw\(\)/' "$ENV_SCRIPT" | sed '$d' >> "$HARNESS_SE_INSTALL"
 cat >> "$HARNESS_SE_INSTALL" <<EOF
 install_openclaw
@@ -1469,6 +1473,7 @@ npm_runtime_broken_hint() { :; }
 EOF
 awk '/^validate_openclaw_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_SE_UPGRADE"
 awk '/^execute_openclaw_lifecycle\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_SE_UPGRADE"
+cat "$REPO_ROOT/root/usr/libexec/openclaw-node.sh" >> "$HARNESS_SE_UPGRADE"
 awk '/^upgrade_openclaw\(\)/,/^do_upgrade\(\)/' "$ENV_SCRIPT" | sed '$d' >> "$HARNESS_SE_UPGRADE"
 cat >> "$HARNESS_SE_UPGRADE" <<EOF
 upgrade_openclaw

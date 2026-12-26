@@ -17,17 +17,8 @@ local function normalize_install_base(value)
 	if paths_ok and oc_paths.normalize_install_path then
 		return oc_paths.normalize_install_path(value)
 	end
-	local raw = tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("/+$", "")
-	if raw == "" then raw = "/opt" end
-	if raw:sub(1, 1) ~= "/" then return nil end
-	if raw:match("[%s'\"`$;&|<>()]") then return nil end
-	local unsafe = { "proc", "sys", "dev", "tmp", "var", "etc", "usr", "bin", "sbin", "lib", "rom", "overlay" }
-	if raw == "/" then return nil end
-	for _, name in ipairs(unsafe) do
-		if raw == "/" .. name or raw:match("^/" .. name .. "/") then return nil end
-	end
-	if raw:match("/openclaw$") then raw = raw:gsub("/openclaw$", "") end
-	return raw ~= "" and raw or nil
+	-- 模块缺失时不能用另一套规则处理传入的安装或卸载路径。
+	return nil
 end
 
 local function get_path_info(input)
@@ -52,9 +43,7 @@ local function is_safe_openclaw_root(value)
 	if paths_ok and oc_paths.is_safe_openclaw_root then
 		return oc_paths.is_safe_openclaw_root(value)
 	end
-	-- 与 luasrc/openclaw/paths.lua 的白名单保持一致（此处仅作模块加载失败时的兜底）
-	if value == "/openclaw" or value == "/opt/openclaw" or value == "/overlay/upper/opt/openclaw" then return true end
-	return value:match("^/mnt/[^/]+/openclaw$") ~= nil or value:match("^/media/[^/]+/openclaw$") ~= nil or value:match("^/srv/[^/]+/openclaw$") ~= nil
+	return false
 end
 
 local function compare_versions(a, b)
@@ -449,98 +438,6 @@ local function get_install_path()
 	return get_path_info().oc_root
 end
 
--- 确保网关端口可用：检测占用并尝试优雅停止或强制杀死占用进程
--- 优雅停止必须走安装目录里的 CLI wrapper 全路径：uhttpd 进程不加载
--- /etc/profile.d，裸 `openclaw` 在 LuCI 环境下必然 PATH 不可达。
-local function gateway_graceful_stop_cmd()
-	local oc_cli = get_install_path() .. "/global/bin/openclaw"
-	return "if [ -x " .. shellquote(oc_cli) .. " ]; then " .. shellquote(oc_cli) .. " gateway stop >/dev/null 2>&1 || true; fi"
-end
-
--- 按 argv 找服务进程。pgrep -f 是子串匹配，sys.exec 自己的 sh -c 命令行就含 "openclaw-gateway"，
--- 会把调用者和任何恰好含该词的进程一起杀掉。
-local function oc_service_pids(include_pty)
-	local pids = {}
-	local iter = nixio.fs.dir("/proc")
-	if not iter then return pids end
-	for name in iter do
-		if name:match("^%d+$") then
-			local f = io.open("/proc/" .. name .. "/cmdline", "rb")
-			local raw = f and f:read(4096) or ""
-			if f then f:close() end
-			local argv = {}
-			for a in raw:gmatch("[^%z]+") do argv[#argv + 1] = a end
-			local a0 = argv[1] or ""
-			local is_node = a0 == "node" or a0:match("/node$") ~= nil
-			local hit = a0:match("^openclaw%-gateway%s*$") ~= nil
-			if not hit and is_node then
-				for i = 2, #argv - 1 do
-					if argv[i] == "gateway" and argv[i + 1] == "run" then hit = true break end
-				end
-				if include_pty and (argv[2] or ""):match("/web%-pty%.js$") then hit = true end
-			end
-			if hit then pids[#pids + 1] = name end
-		end
-	end
-	return pids
-end
-
-local function kill_oc_service_pids(signal, include_pty)
-	local sys = require "luci.sys"
-	local pids = oc_service_pids(include_pty)
-	if #pids > 0 then
-		sys.exec("kill -" .. signal .. " " .. table.concat(pids, " ") .. " >/dev/null 2>&1 || true")
-	end
-end
-
-local function ensure_port_free(port)
-	local sys = require "luci.sys"
-	if not port or port == "" then return end
-	if not tostring(port):match("^%d+$") then return end
-	-- 优先尝试使用 openclaw 自身的 stop 命令（如果已安装）
-	sys.exec(gateway_graceful_stop_cmd())
-
-	-- 查询占用端口的行
-	local check_cmd = ""
-	if os.execute("command -v ss >/dev/null 2>&1") == 0 then
-		check_cmd = "ss -tulnp 2>/dev/null | grep -E " .. shellquote(":" .. port .. " ") .. " || true"
-	else
-		check_cmd = "netstat -tulnp 2>/dev/null | grep -E " .. shellquote(":" .. port .. " ") .. " || true"
-	end
-	local out = sys.exec(check_cmd)
-	out = out or ""
-	if out:match("%S") then
-		-- 尝试解析 pid
-		local pid = out:match("pid=(%d+)") or out:match(" (%d+)/") or out:match("/(%d+)")
-		pid = pid and pid:gsub("%s+", "") or nil
-		if pid and pid ~= "" then
-			-- 再次尝试优雅停止
-			sys.exec(gateway_graceful_stop_cmd())
-			-- 发送 SIGTERM
-			sys.exec("kill -TERM " .. pid .. " >/dev/null 2>&1 || true")
-			-- 等待释放，最多等待 5 次（每次 1s）
-			for i = 1,5 do
-				local still = sys.exec(check_cmd) or ""
-				if not still:match("%S") then break end
-				os.execute("sleep 1")
-			end
-			-- 如果仍然存在则强杀
-			local still2 = sys.exec(check_cmd) or ""
-			if still2:match("%S") then
-				sys.exec("kill -9 " .. pid .. " >/dev/null 2>&1 || true")
-			end
-		else
-			-- 未能解析 PID，则尝试批量杀死关键进程名
-			kill_oc_service_pids("TERM")
-			os.execute("sleep 1")
-			local still3 = sys.exec(check_cmd) or ""
-			if still3:match("%S") then
-				kill_oc_service_pids("KILL")
-			end
-		end
-	end
-end
-
 local function read_upgrade_transaction_status(install_path)
 	local status = {
 		phase = "idle",
@@ -587,6 +484,15 @@ end
 -- ═══════════════════════════════════════════
 -- 状态查询 API: 返回 JSON
 -- ═══════════════════════════════════════════
+local function read_core_config(path)
+	local f = io.open(path, "r")
+	if not f then return nil end
+	local content = f:read("*a")
+	f:close()
+	local ok, data = pcall(require("luci.jsonc").parse, content)
+	if ok and type(data) == "table" then return data end
+end
+
 function action_status()
 	local http = require "luci.http"
 	local sys = require "luci.sys"
@@ -665,10 +571,18 @@ function action_status()
 		end
 	end
 
-	-- 网关端口检查
-	local gw_check_cmd = "if command -v ss >/dev/null 2>&1; then ss -tulnp 2>/dev/null | grep -c ':" .. port .. " ' || echo 0; else netstat -tulnp 2>/dev/null | grep -c ':" .. port .. " ' || echo 0; fi"
-		local gw_check = sys.exec(gw_check_cmd):gsub("%s+", "")
-	result.gateway_running = (tonumber(gw_check) or 0) > 0
+	-- 一次获取两条 TCP 监听记录。端口由其他程序占用时不能给它发送 Token。
+	local listeners = require("openclaw.service").inspect(node_bin, port, pty_port)
+	result.gateway_running = listeners.gateway.state == "running"
+	result.pty_running = listeners.pty.state == "running"
+	result.gateway_scope = listeners.gateway.scope
+	result.pty_conflict = listeners.pty.state == "conflict"
+	result.pty_unconfirmed = listeners.pty.state == "unknown"
+	if listeners.gateway.state == "conflict" then
+		result.gateway_error = "端口 " .. port .. " 已被其他程序占用，请检查网关端口设置。"
+	elseif listeners.gateway.state == "unknown" then
+		result.gateway_error = "无法核实端口 " .. port .. " 的监听进程，请检查 ss 或 netstat。"
+	end
 
 	-- 如果端口未监听，结合 procd 与真实进程判断状态。
 	-- 不能只看 pid 字段或 pidfile：procd crash-loop / stale pidfile 会让 LuCI 误显示“正在启动”。
@@ -703,50 +617,50 @@ function action_status()
 		end
 	end
 
-	-- PTY 端口检查
-	local pty_check = sys.exec("netstat -tulnp 2>/dev/null | grep -c ':" .. pty_port .. " ' || echo 0"):gsub("%s+", "")
-	result.pty_running = (tonumber(pty_check) or 0) > 0
-
-	-- 读取当前活跃模型 (使用自定义安装路径)
-	local config_file = install_path .. "/data/.openclaw/openclaw.json"
-	local cf = io.open(config_file, "r")
-	if cf then
-		local content = cf:read("*a")
-		cf:close()
-		-- 简单正则提取 "primary": "xxx"
-		local model = content:match('"primary"%s*:%s*"([^"]+)"')
-		if model and model ~= "" then
-			result.active_model = model
+	-- procd 注册前中止时没有实例退出码，读取本次启动检查的分类。
+	if enabled == "1" and not result.gateway_running then
+		local messages = {
+			node_exec = "服务用户执行 Node.js 失败，请运行 /etc/init.d/openclaw check_exec。",
+			node_missing = "未找到 Node.js，请先安装运行环境。",
+			node_version = "Node.js 版本不可用，请运行 openclaw-env node。",
+			core_missing = "未找到 OpenClaw 入口，请检查安装路径或安装运行环境。",
+			same_port = "网关和配置终端不能使用同一端口。",
+			port_conflict = "启动时网关端口被占用，请检查端口后重新启动。",
+			invalid_path = "安装路径无效，请检查 openclaw.main.install_path。"
+		}
+		local error_file = io.open("/var/run/openclaw-start.error", "r")
+		if error_file then
+			local reason = error_file:read("*l")
+			error_file:close()
+			result.gateway_error = result.gateway_error or messages[reason]
 		end
+		if result.gateway_error then
+			result.gateway_starting, result.gateway_failed = false, true
+		end
+	end
 
-		-- 读取已配置的渠道列表
+	-- 只读配置中实际的模型和渠道，避免把插件注册、停用的渠道或其它 primary 字段当作已启用。
+	local config = read_core_config(install_path .. "/data/.openclaw/openclaw.json")
+	if config then
+		local defaults = type(config.agents) == "table" and config.agents.defaults
+		local model = type(defaults) == "table" and defaults.model
+		if type(model) == "table" then model = model.primary end
+		if type(model) == "string" and model ~= "" then result.active_model = model end
 		local channels = {}
-		if content:match('"openclaw%-weixin"%s*:%s*{') then
-			channels[#channels+1] = "微信"
+		local names = {
+			{ "openclaw-weixin", "微信" }, { "qqbot", "QQ" }, { "telegram", "Telegram" },
+			{ "discord", "Discord" }, { "feishu", "飞书" }, { "slack", "Slack" }
+		}
+		for _, pair in ipairs(names) do
+			local c = type(config.channels) == "table" and config.channels[pair[1]]
+			if type(c) == "table" and c.enabled ~= false then channels[#channels+1] = pair[2] end
 		end
-		if content:match('"qqbot"%s*:%s*{') and content:match('"appId"%s*:%s*"[^"]+"') then
-			channels[#channels+1] = "QQ"
-		end
-		if content:match('"telegram"%s*:%s*{') and content:match('"botToken"%s*:%s*"[^"]+"') then
-			channels[#channels+1] = "Telegram"
-		end
-		if content:match('"discord"%s*:%s*{') then
-			channels[#channels+1] = "Discord"
-		end
-		if content:match('"feishu"%s*:%s*{') then
-			channels[#channels+1] = "飞书"
-		end
-		if content:match('"slack"%s*:%s*{') then
-			channels[#channels+1] = "Slack"
-		end
-		if #channels > 0 then
-			result.channels = table.concat(channels, ", ")
-		end
+		if #channels > 0 then result.channels = table.concat(channels, ", ") end
 	end
 
 	-- PID 和内存
 	if result.gateway_running then
-		local pid = sys.exec("netstat -tulnp 2>/dev/null | awk '/:" .. port .. " /{split($NF,a,\"/\");print a[1];exit}'"):gsub("%s+", "")
+		local pid = listeners.gateway.pid
 		if pid and pid ~= "" then
 			result.pid = pid
 			-- 内存 (VmRSS from /proc)
@@ -1082,33 +996,49 @@ function action_uninstall()
 		return
 	end
 	local q_install_path = shellquote(install_path)
+	local actual = nixio.fs.realpath(install_path)
+	if actual and actual ~= install_path then
+		http.prepare_content("application/json")
+		http.write_json({ status = "error", message = "安装路径经过符号链接，已取消卸载。请先确认实际目录。" })
+		return
+	end
 
-	-- 1. 停止服务 (通过 init.d 正常流程)
-	sys.exec("/etc/init.d/openclaw stop >/dev/null 2>&1")
-	
-	-- 2. 获取配置端口，确保在清理前端口对应的进程都被杀掉
-	local port = uci:get("openclaw", "main", "port") or "18789"
-	local pty_port = uci:get("openclaw", "main", "pty_port") or "18793"
-	
-	-- 3. 终极无感化清理僵尸进程
-	sys.exec("for p in " .. port .. " " .. pty_port .. "; do pid=$(netstat -tulnp 2>/dev/null | grep \":$p \" | awk '{print $7}' | cut -d'/' -f1); [ -n \"$pid\" ] && kill -9 \"$pid\" 2>/dev/null; done")
-	sys.exec("ss -tulnp 2>/dev/null | awk '/:" .. port .. " |:" .. pty_port .. " /{print $NF}' | awk -F',' '{print $2}' | awk -F'=' '{print $2}' | xargs -r kill -9 2>/dev/null")
-	kill_oc_service_pids("KILL", true)
-	-- BusyBox pgrep 没有 -u，按 /proc 属主枚举服务用户的进程
-	sys.exec("ls -ld /proc/[0-9]* 2>/dev/null | awk '$3 == \"openclaw\" { p = $NF; sub(\".*/\", \"\", p); print p }' | xargs -r kill -9 2>/dev/null")
+	-- 运行目录或其子目录本身是挂载点时，不能先卸载再递归删除隐藏的底层目录。
+	local mounts = io.open("/proc/mounts", "r")
+	if not mounts then
+		http.prepare_content("application/json")
+		http.write_json({ status = "error", message = "无法核实挂载信息，已取消卸载。" })
+		return
+	end
+	for line in mounts:lines() do
+		local target = line:match("^%S+%s+(%S+)")
+		if target and (target == install_path or target:sub(1, #install_path + 1) == install_path .. "/") then
+			mounts:close()
+			http.prepare_content("application/json")
+			http.write_json({ status = "error", message = "运行目录内存在挂载点，请先确认并手动解除挂载。" })
+			return
+		end
+	end
+	mounts:close()
 
+	-- 注销失败时保留配置和文件，避免仍有进程向运行目录写入。
+	if sys.call("/etc/init.d/openclaw stop >/dev/null 2>&1") ~= 0 then
+		http.prepare_content("application/json")
+		http.write_json({ status = "error", message = "无法停止服务，已取消卸载。" })
+		return
+	end
+
+	-- procd 注销实例后由 service_stopped 清理残留写进程。禁止按端口发信号。
 	-- 禁用开机启动
 	sys.exec("/etc/init.d/openclaw disable 2>/dev/null")
 	-- 设置 UCI enabled=0
 	sys.exec("uci set openclaw.main.enabled=0; uci commit openclaw 2>/dev/null")
-	-- 删除 Node.js + OpenClaw 运行环境 (包含所有插件: qqbot, 飞书等)
-        -- 尝试先解绑可能挂载的目录；失败不阻断后续删除。
-        sys.exec("umount " .. q_install_path .. " 2>/dev/null || true")
-        -- 删除 Node.js + OpenClaw 运行环境。不要通过全局提权绕过权限问题。
-        sys.exec("rm -rf " .. q_install_path)
-        -- OverlayFS 兼容: 只清理同一规范化路径在 upper 层的残留。
-	local overlay_install_path = "/overlay/upper" .. install_path
-        sys.exec("[ -d " .. shellquote(overlay_install_path) .. " ] && rm -rf " .. shellquote(overlay_install_path) .. " 2>/dev/null || true")
+	-- 通过挂载后的正常路径删除，不绕过 OverlayFS 直接改写 upper 层。
+	if sys.call("rm -rf " .. q_install_path) ~= 0 or nixio.fs.stat(install_path, "type") then
+		http.prepare_content("application/json")
+		http.write_json({ status = "error", message = "运行目录清理失败，服务已停用，已保留服务用户。请检查挂载和权限。" })
+		return
+	end
 	-- 清理临时文件
 	sys.exec("rm -f /tmp/openclaw-setup.* /tmp/openclaw-update.log /tmp/openclaw-plugin-upgrade.* /var/run/openclaw*.pid")
 	-- 清理 LuCI 缓存
@@ -1134,15 +1064,13 @@ function action_get_token()
 	local token = uci:get("openclaw", "main", "token") or ""
 	local pty_token = uci:get("openclaw", "main", "pty_token") or ""
 	if token == "" then
-		local install_path = normalize_install_path(uci:get("openclaw", "main", "install_path"))
-		local config_file = install_path .. "/data/.openclaw/openclaw.json"
-		local cf = io.open(config_file, "r")
-		if cf then
-			local content = cf:read("*a")
-			cf:close()
-			token = content:match('"token"%s*:%s*"([^"]+)"') or ""
-		end
+		-- 老配置可能只有 JSON。只取网关字段，不能把 Discord 等渠道的同名密钥发给控制台。
+		local base = normalize_install_base(uci:get("openclaw", "main", "install_path"))
+		local config = base and read_core_config(get_path_info(base).config_file)
+		local auth = config and type(config.gateway) == "table" and config.gateway.auth
+		if type(auth) == "table" and type(auth.token) == "string" then token = auth.token end
 	end
+	http.header("Cache-Control", "no-store")
 	http.prepare_content("application/json")
 	http.write_json({ token = token, pty_token = pty_token })
 end

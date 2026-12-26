@@ -12,6 +12,7 @@ oc_normalize_install_path() {
 	# 空值统一回到 /opt，保持历史兼容。
 	[ -n "$raw" ] || raw="/opt"
 
+	case "$raw" in *[[:cntrl:]]*) return 1 ;; esac
 	# 去掉首尾空白和末尾斜杠。OpenWrt busybox sed 支持基础表达式。
 	raw=$(printf '%s' "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s:/*$::')
 	[ -n "$raw" ] || raw="/"
@@ -25,6 +26,11 @@ oc_normalize_install_path() {
 		*[\ \	]*|*\'*|*\"*|*\`*|*\$*|*\;*|*\&*|*\|*|*\<*|*\>*|*\(*|*\)*)
 			return 1
 			;;
+	esac
+
+	# 路径会被用于 PATH、权限修正和卸载。拒绝通配符、父目录和歧义分隔符。
+	case "$raw/" in
+		*//*|*/./*|*/../*|*:*|*\\*|*\**|*\?*|*\[*|*\]*|*/openclaw/openclaw/) return 1 ;;
 	esac
 
 	case "$raw" in
@@ -98,6 +104,9 @@ oc_probe_writable_root() {
 
 oc_safe_openclaw_root() {
 	local root="${1:-}"
+	case "$root/" in
+		*//*|*/./*|*/../*|*:*|*\\*|*\**|*\?*|*\[*|*\]*|*[[:cntrl:]]*) return 1 ;;
+	esac
 	case "$root" in
 		*/openclaw) ;;
 		*) return 1 ;;

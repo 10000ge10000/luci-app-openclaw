@@ -44,8 +44,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-sed -n '/^_oc_gateway_pids()/,/^}/p; /^_oc_path_ancestors()/,/^}/p; /^_oc_ensure_user_exec()/,/^}/p' "$INITD" > "$WORK/funcs.sh"
-for fn in _oc_gateway_pids _oc_path_ancestors _oc_ensure_user_exec; do
+sed -n '/^_oc_user_node()/,/^}/p; /^_oc_path_ancestors()/,/^}/p; /^_oc_ensure_user_exec()/,/^}/p' "$INITD" > "$WORK/funcs.sh"
+for fn in _oc_user_node _oc_path_ancestors _oc_ensure_user_exec; do
 	grep -q "^${fn}()" "$WORK/funcs.sh" || fail "init.d must define ${fn}"
 done
 
@@ -79,7 +79,7 @@ EOF
 cat > "$WORK/bin/start-stop-daemon" <<EOF
 #!/bin/sh
 echo "\$*" >> "$WORK/ssd.log"
-if [ -f "$WORK/ssd.fail" ]; then
+if [ -f "$WORK/ssd.fail" ] || [ ! -f "$WORK/chmod.log" ]; then
 	echo "start-stop-daemon: cannot run 'node': Permission denied"
 	exit 1
 fi
@@ -89,9 +89,11 @@ chmod +x "$WORK/bin/"*
 
 run_exec_check() {
 	PATH="$WORK/bin:$PATH" NODE_BASE="$LOCKED/oc/node" OC_GLOBAL="$LOCKED/oc/global" OC_DATA="$LOCKED/oc/data" \
-		NODE_BIN="$LOCKED/oc/node/bin/node" sh -c '. "$1"; _oc_ensure_user_exec' sh "$WORK/funcs.sh"
+		NODE_BIN="$LOCKED/oc/node/bin/node" sh -c '. "$1"; _oc_ensure_user_exec "$2"' sh "$WORK/funcs.sh" "${1:-}"
 }
 
+if run_exec_check check >/dev/null; then fail "只读检查必须返回真实的失败状态"; fi
+[ ! -e "$WORK/chmod.log" ] || fail "只读检查不可修改权限"
 out=$(run_exec_check)
 [ "$(cat "$WORK/chmod.log" 2>/dev/null)" = "o+x $LOCKED" ] \
 	|| fail "only the ancestor lacking o+x must be fixed (chmod log: $(cat "$WORK/chmod.log" 2>/dev/null))"
@@ -100,12 +102,28 @@ grep -q -- "-c openclaw:openclaw -x $LOCKED/oc/node/bin/node -- --version" "$WOR
 grep -q "$LOCKED" "$WORK/logger.log" || fail "permission repair must be logged"
 [ -z "$out" ] || fail "successful probe must stay quiet (got: $out)"
 
+run_exec_check >/dev/null
+[ "$(wc -l < "$WORK/chmod.log" | tr -d ' ')" = 1 ] || fail "探测成功时不应更改权限"
 : > "$WORK/logger.log"
 touch "$WORK/ssd.fail"
-out=$(run_exec_check)
+if out=$(run_exec_check); then fail "重试失败后仍允许 procd 启动"; fi
 grep -q "无法执行 $LOCKED/oc/node/bin/node (退出码 1)" "$WORK/logger.log" || fail "failed probe must log the reason"
 grep -q 'Permission denied' "$WORK/logger.log" || fail "failed probe must keep the original error text"
 case "$out" in *"无法执行"*) ;; *) fail "failed probe must tell the caller (got: $out)" ;; esac
+
+# 在没有 su 的固件上，start-stop-daemon 失败后 rm -f 成功不能吞掉退出码。
+sed -n '/^run_openclaw_cli_as_user()/,/^)/p; /^[[:space:]]*_run_doctor_fix()/,/^[[:space:]]*}/p' "$INITD" >> "$WORK/funcs.sh"
+touch "$LOCKED/oc/node/bin/node"
+chmod +x "$LOCKED/oc/node/bin/node"
+if PATH="$WORK/bin:$PATH" NODE_BIN="$LOCKED/oc/node/bin/node" OC_DATA="$LOCKED/oc/data" \
+	sh -c '. "$1"; _run_doctor_fix /test/openclaw.mjs' sh "$WORK/funcs.sh"; then
+	fail "doctor --fix 失败不可记录为修复成功"
+fi
+grep -Fq '/test/openclaw.mjs doctor --fix' "$WORK/ssd.log" || fail "doctor 必须以服务用户执行"
+# 向已识别的网关发信号之前必须判断进程归属。
+if grep -Eq 'kill .*"(\$port_pid|\$_spid|\$gw_pid2)"' "$INITD" "$REPO_ROOT/root/usr/share/openclaw/oc-config.sh"; then
+	fail "仅凭端口获取的 PID 不能用于停止服务"
+fi
 
 # ── 行为: argv 识别 (需要 /proc 与 node) ──
 NODE="${OC_TEST_NODE:-$(command -v node 2>/dev/null || true)}"
@@ -119,28 +137,24 @@ fi
 # 与真实网关子进程一样把进程标题改成 openclaw-gateway
 ( "$NODE" -e 'process.title="openclaw-gateway"; setTimeout(()=>{}, 60000)' >/dev/null 2>&1 & echo $! > "$WORK/child.pid" )
 # 与真实网关主进程一样是 node <入口> gateway run
-( "$NODE" -e 'setTimeout(()=>{}, 60000)' /x/openclaw.mjs gateway run --port 1 >/dev/null 2>&1 & echo $! > "$WORK/main.pid" )
+echo 'setTimeout(()=>{}, 60000)' > "$WORK/openclaw.mjs"
+( "$NODE" "$WORK/openclaw.mjs" gateway run --port 1 >/dev/null 2>&1 & echo $! > "$WORK/main.pid" )
 DECOY=$(cat "$WORK/decoy.pid")
 CHILD=$(cat "$WORK/child.pid")
 MAIN=$(cat "$WORK/main.pid")
 sleep 1
 
-PIDS=" $(sh -c '. "$1"; _oc_gateway_pids' sh "$WORK/funcs.sh" | tr '\n' ' ') "
-case "$PIDS" in *" $DECOY "*) fail "decoy shell must not be treated as gateway (got:$PIDS)" ;; esac
-case "$PIDS" in *" $CHILD "*) ;; *) fail "openclaw-gateway child must be found (got:$PIDS)" ;; esac
-case "$PIDS" in *" $MAIN "*) ;; *) fail "node ... gateway run main process must be found (got:$PIDS)" ;; esac
-
-# 控制器里的 Lua 版本需要 nixio，路由器上才有
-if command -v lua >/dev/null 2>&1 && lua -e 'require "nixio.fs"' 2>/dev/null; then
-	{
-		echo 'nixio = require "nixio"; nixio.fs = require "nixio.fs"'
-		sed -n '/^local function oc_service_pids(/,/^end/p' "$CONTROLLER"
-		echo 'print(table.concat(oc_service_pids(false), " "))'
-	} > "$WORK/pids.lua"
-	LPIDS=" $(lua "$WORK/pids.lua") "
-	case "$LPIDS" in *" $DECOY "*) fail "lua: decoy shell must not match (got:$LPIDS)" ;; esac
-	case "$LPIDS" in *" $CHILD "*) ;; *) fail "lua: gateway child must match (got:$LPIDS)" ;; esac
-	case "$LPIDS" in *" $MAIN "*) ;; *) fail "lua: gateway main must match (got:$LPIDS)" ;; esac
+LUA=$(command -v lua5.1 || command -v lua || true)
+if [ -n "$LUA" ]; then
+	"$LUA" - "$REPO_ROOT" "$DECOY" "$CHILD" "$MAIN" <<'LUA'
+package.path = arg[1] .. "/luasrc/?.lua;" .. package.path
+local service = require "openclaw.service"
+for i = 2, 4 do
+	local f = assert(io.open("/proc/" .. arg[i] .. "/cmdline", "rb"))
+	local role = service.argv_role(f:read("*a"))
+	f:close()
+	assert(role == (i == 2 and "other" or "gateway"), "错误识别进程 " .. arg[i])
+end
+LUA
 fi
-
 echo "ok"

@@ -157,8 +157,8 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 </div>
 
 <div id="oc-console-loopback-hint" style="display:none; padding:10px 14px; margin-bottom:14px; background:#fffbe6; border:1px solid #ffe58f; border-left:4px solid #faad14; border-radius:6px; font-size:13px; color:#874d00; line-height:1.6;">
-	⚠️ <strong>网关只监听本机（绑定模式 loopback）</strong>：「打开控制台」默认访问路由器地址 <code id="oc-console-loopback-addr"></code>，这个地址不对局域网开放，浏览器会提示拒绝连接。<br/>
-	请先在电脑上建立 SSH 隧道：<code id="oc-console-loopback-tunnel"></code>，再打开 <code>http://localhost:18790/</code>。不需要改网关的绑定模式；改成 lan 会让局域网内所有设备都能访问网关端口。
+	⚠️ <strong>网关只监听本机（loopback）</strong>：局域网无法直接访问路由器地址 <code id="oc-console-loopback-addr"></code>。<br/>
+	请先在电脑上建立 SSH 隧道：<code id="oc-console-loopback-tunnel"></code>，再打开 <code>http://127.0.0.1:18790/</code>。隧道链接不会自动携带网关 Token。
 </div>
 
 <div id="oc-console-context-hint" style="display:none; padding:10px 14px; margin-bottom:14px; background:#e6f4ff; border:1px solid #91caff; border-left:4px solid #1677ff; border-radius:6px; font-size:13px; color:#0958d9; line-height:1.6;">
@@ -223,8 +223,18 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 		return url;
 	}
 
+	function isLocalPage() {
+		return /^(localhost|127\.0\.0\.1|\[::1\]|::1)$/i.test(window.location.hostname);
+	}
+
+	function useTunnel() {
+		return gatewayBind === 'loopback' && !isLocalPage() && !uciHttpsConsoleUrl;
+	}
+
 	function getExternalConsoleUrl() {
 		if (uciHttpsConsoleUrl && uciHttpsConsoleUrl.indexOf('https://') === 0) return uciHttpsConsoleUrl;
+		// 本地端口可能被其他应用占用，不能把网关凭据带给未核实的隧道。
+		if (useTunnel()) return 'http://127.0.0.1:18790/';
 		return appendGatewayToken(getGatewayBaseUrl());
 	}
 
@@ -232,8 +242,8 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 		var hintEl = document.getElementById('oc-console-context-hint');
 		var directBtn = document.getElementById('oc-console-direct-btn');
 		if (directBtn) directBtn.href = getExternalConsoleUrl();
-		var isLocalHost = getGatewayBaseUrl().indexOf('http://localhost') === 0 || getGatewayBaseUrl().indexOf('http://127.0.0.1') === 0;
-		if (hintEl) hintEl.style.display = isLocalHost ? 'none' : 'block';
+		var isLocalHost = isLocalPage();
+		if (hintEl) hintEl.style.display = (isLocalHost || useTunnel()) ? 'none' : 'block';
 		updateLoopbackHint(isLocalHost);
 	}
 
@@ -279,6 +289,7 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 			(new XHR()).get(statusUrl, null, function(x) {
 				try {
 					var d = JSON.parse(x.responseText);
+					if (d.gateway_scope) gatewayBind = d.gateway_scope;
 					var externalUrl = getExternalConsoleUrl();
 					if (d.active_model) {
 						modelEl.textContent = d.active_model;
@@ -287,6 +298,7 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 						if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
 						statusTextEl.innerHTML = '<span style="color:#1a7f37;">● 网关运行中</span>';
 						openBtn.href = externalUrl;
+						if (useTunnel()) openBtn.textContent = '↗ 打开本地隧道';
 						actionsEl.style.display = 'flex';
 						updateContextHint();
 						if (location.protocol === 'https:' && externalUrl.indexOf('https://') !== 0) {
@@ -305,8 +317,8 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 						loading.innerHTML = '<div style="text-align:center;color:#666;">' +
 							'<div style="font-size:40px;margin-bottom:12px;">×</div>' +
 							'<div style="font-size:15px;margin-bottom:6px;">OpenClaw 网关启动失败</div>' +
-							'<div style="font-size:12px;color:#999;">退出码：' + (d.gateway_exit_code || '-') + '。' +
-							(String(d.gateway_exit_code) === '127' ? 'openclaw 用户无法执行 Node，多为安装路径某级目录权限不足或分区以 noexec 挂载。' : '') +
+							'<div style="font-size:12px;color:#999;">' + escapeHtml(d.gateway_error || ('退出码：' + (d.gateway_exit_code || '-') + '。')) +
+							(String(d.gateway_exit_code) === '127' ? '请运行 /etc/init.d/openclaw check_exec 检查服务用户、Node 和路径权限。' : '') +
 							'请查看系统日志 (logread -e openclaw) 或安装日志。</div>' +
 							'</div>';
 					} else if (d.gateway_starting) {
@@ -355,7 +367,13 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 			container.appendChild(launcherEl);
 		}
 		var launchBtn = document.getElementById('oc-console-launch-btn');
-		if (launchBtn) launchBtn.href = url;
+		if (launchBtn) {
+			launchBtn.href = url;
+			if (useTunnel()) {
+				launchBtn.textContent = '↗ 建立隧道后打开本地控制台';
+				launcherEl.querySelector('.oc-launch-title').textContent = '请先按上方命令建立 SSH 隧道';
+			}
+		}
 	}
 
 	function escapeHtml(str) {

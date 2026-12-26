@@ -28,4 +28,9 @@ fi
 quoted=$(oc_quote "/mnt/a'b/openclaw")
 [ "$quoted" = "'/mnt/a'\\''b/openclaw'" ] || fail "shell quote"
 
+for v in '/mnt/../opt' '/mnt/./usb' '/mnt//usb' '/mnt/*' '/mnt/?' '/mnt/[ab]' '/mnt/a:b' '/mnt/a\b' '/mnt/usb/openclaw/openclaw'; do
+	if oc_normalize_install_path "$v" >/dev/null; then fail "拒绝歧义路径 $v"; fi
+done
+if oc_safe_openclaw_root '/mnt/../openclaw'; then fail "拒绝父目录"; fi
+[ "$(oc_normalize_install_path '/mnt/存储-1/ai')" = '/mnt/存储-1/ai' ] || fail "中文嵌套路径"
 echo "ok"

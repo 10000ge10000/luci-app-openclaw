@@ -1139,7 +1139,7 @@ install_openclaw() {
 	oc_found=$(find_oc_entry)
 	local oc_ver=""
 	if [ -n "$oc_found" ]; then
-		oc_ver=$("$NODE_BIN" "$oc_found" --version 2>/dev/null | tr -d '[:space:]')
+		oc_ver=$(oc_cli_version "$NODE_BIN" "$oc_found" || true)
 	fi
 	if [ -n "$oc_ver" ]; then
 		log_info "OpenClaw v${oc_ver} 安装成功"
@@ -1313,7 +1313,7 @@ do_check() {
 	local oc_entry=""
 	oc_entry=$(find_oc_entry)
 	if [ -n "$oc_entry" ] && [ -x "$NODE_BIN" ]; then
-		echo "  OpenClaw: v$($NODE_BIN $oc_entry --version 2>/dev/null | tr -d '[:space:]')"
+		echo "  OpenClaw: v$(oc_installed_version "$NODE_BIN" "$oc_entry" || echo 未知)"
 	else
 		echo "  OpenClaw: 未安装"
 	fi
@@ -1878,7 +1878,7 @@ upgrade_openclaw() {
 		[ -z "$new_ver" ] && new_ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$final_pkg_dir/package.json" 2>/dev/null | head -1)
 	fi
 	if [ -z "$new_ver" ] && [ -n "$final_installed_entry" ]; then
-		new_ver=$("$NODE_BIN" "$final_installed_entry" --version 2>/dev/null | tr -d '[:space:]' || true)
+		new_ver=$(oc_cli_version "$NODE_BIN" "$final_installed_entry" || true)
 	fi
 
 	rep_result="success"
@@ -2075,7 +2075,7 @@ do_setup_offline() {
 				log_error "OpenClaw 离线包契约校验或 lifecycle 脚本执行失败"
 				exit 1
 			fi
-			local oc_ver=$("$NODE_BIN" "$oc_entry" --version 2>/dev/null | tr -d '[:space:]')
+			local oc_ver=$(oc_cli_version "$NODE_BIN" "$oc_entry" || true)
 			if ! install_openclaw_cli_wrapper; then
 				log_error "OpenClaw CLI wrapper 安装失败"
 				exit 1

@@ -24,6 +24,7 @@ function normalizeInstallPath(raw) {
   let value = String(raw || '').trim().replace(/\/+$/, '');
   if (!value) value = '/opt';
   if (!value.startsWith('/')) return '/opt';
+  if (value.includes('//') || /\/\.{1,2}(\/|$)|[:\\*?\[\]]|\/openclaw\/openclaw$/.test(value)) return '/opt';
   if (/[\s'"`$;&|<>()]/.test(value)) return '/opt';
   if (/^\/(proc|sys|dev|tmp|var|etc|usr|bin|sbin|lib|rom|overlay)(\/|$)/.test(value) || value === '/') return '/opt';
   if (value.endsWith('/openclaw')) value = value.slice(0, -'/openclaw'.length) || '/opt';

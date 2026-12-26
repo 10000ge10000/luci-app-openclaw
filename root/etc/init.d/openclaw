@@ -5,9 +5,10 @@ USE_PROCD=1
 START=99
 STOP=10
 
-EXTRA_COMMANDS="setup status_service restart_gateway"
+EXTRA_COMMANDS="setup status_service restart_gateway check_exec"
 EXTRA_HELP="    setup            下载 Node.js 并安装 OpenClaw
         status_service   显示服务状态
+        check_exec       只读检查服务用户和 Node.js 执行权限
         restart_gateway  仅重启 Gateway 实例 (不影响 Web PTY)"
 
 # ── 安装路径 (支持自定义) ──
@@ -23,7 +24,7 @@ fix_openclaw_state_permissions() {
 OC_CONFIGURED_PATH="$(uci -q get openclaw.main.install_path 2>/dev/null || echo '/opt')"
 if command -v oc_load_paths >/dev/null 2>&1; then
 	if ! oc_load_paths "$OC_CONFIGURED_PATH"; then
-		logger -t openclaw "安装路径无效: $OC_CONFIGURED_PATH"
+		OC_PATH_INVALID=1
 		OC_BASE_PATH="/opt"
 		OC_INSTALL_PATH="/opt/openclaw"
 		NODE_BASE="${OC_INSTALL_PATH}/node"
@@ -56,36 +57,44 @@ _oc_fix_opt() {
 	fi
 	return 1
 }
-_oc_fix_opt
 
 NODE_BIN="${NODE_BASE}/bin/node"
 CONFIG_FILE="${OC_DATA}/.openclaw/openclaw.json"
 
-run_openclaw_cli_as_user() {
-	local oc_entry="$1"
-	shift
-	local pid_file="/tmp/openclaw-cli-$$.pid"
-	local rc
+# 使用同一套降权逻辑执行启动探测、doctor 和插件 CLI。不得回退到 root。
+_oc_user_node() {
+	local _pidf="/tmp/openclaw-cli-$$.pid" _rc=0 _cmd _arg
+	if command -v start-stop-daemon >/dev/null 2>&1; then
+		rm -f "$_pidf"
+		start-stop-daemon -S -m -p "$_pidf" -c openclaw:openclaw -x "$NODE_BIN" -- "$@" || _rc=$?
+		rm -f "$_pidf"
+		return "$_rc"
+	elif command -v runuser >/dev/null 2>&1; then
+		runuser -u openclaw -- "$NODE_BIN" "$@"
+	elif command -v su >/dev/null 2>&1; then
+		_cmd="exec $(oc_quote "$NODE_BIN")"
+		for _arg in "$@"; do _cmd="$_cmd $(oc_quote "$_arg")"; done
+		su -s /bin/sh openclaw -c "$_cmd"
+	else
+		echo "没有可用于切换用户的 start-stop-daemon、runuser 或 su" >&2
+		return 127
+	fi
+}
 
-	[ -x "$NODE_BIN" ] || return 127
-	id -u openclaw >/dev/null 2>&1 || return 127
-	rm -f "$pid_file"
+run_openclaw_cli_as_user() (
+	[ -x "$NODE_BIN" ] || exit 127
+	id -u openclaw >/dev/null 2>&1 || exit 127
 	ulimit -v unlimited 2>/dev/null || true
 	ulimit -m unlimited 2>/dev/null || true
 	ulimit -d unlimited 2>/dev/null || true
-	(
-		cd "${OC_DATA:-$OC_INSTALL_PATH}" 2>/dev/null || true
-		HOME="$OC_DATA" OPENCLAW_HOME="$OC_DATA" OPENCLAW_STATE_DIR="${OC_DATA}/.openclaw" \
-			OPENCLAW_CONFIG_PATH="$CONFIG_FILE" NODE_ICU_DATA="${NODE_BASE}/share/icu" \
-			NPM_CONFIG_CACHE="${OC_DATA}/.npm" npm_config_cache="${OC_DATA}/.npm" TMPDIR="${OC_DATA}/.tmp" \
-			PATH="${NODE_BASE}/bin:${OC_GLOBAL}/bin:$PATH" \
-			start-stop-daemon -S -m -p "$pid_file" -c openclaw:openclaw \
-			-x "$NODE_BIN" -- "$oc_entry" "$@"
-	)
-	rc=$?
-	rm -f "$pid_file"
-	return "$rc"
-}
+	cd "${OC_DATA:-$OC_INSTALL_PATH}" 2>/dev/null || exit 1
+	export OPENCLAW_SUPERVISOR_MODE=external OPENCLAW_SERVICE_REPAIR_POLICY=external
+	export HOME="$OC_DATA" OPENCLAW_HOME="$OC_DATA" OPENCLAW_STATE_DIR="${OC_DATA}/.openclaw"
+	export OPENCLAW_CONFIG_PATH="$CONFIG_FILE" NODE_ICU_DATA="${NODE_BASE}/share/icu"
+	export NPM_CONFIG_CACHE="${OC_DATA}/.npm" npm_config_cache="${OC_DATA}/.npm" TMPDIR="${OC_DATA}/.tmp"
+	export PATH="${NODE_BASE}/bin:${OC_GLOBAL}/bin:$PATH"
+	_oc_user_node "$@"
+)
 
 get_oc_entry() {
 local search_dirs="${OC_GLOBAL}/lib/node_modules/openclaw
@@ -303,6 +312,23 @@ fi
 chown openclaw:openclaw "$CONFIG_FILE" 2>/dev/null || true
 }
 
+# shell 只接收固定状态名和数字 PID，不解析 ss/netstat 的自由文本。
+_oc_read_listeners() {
+	local result
+	result=$(lua /usr/lib/lua/openclaw/service.lua listeners "$NODE_BIN" "$1" "$2" 2>/dev/null) || result=""
+	set -- $result
+	OC_GW_STATE="${1:-unknown}"
+	OC_GW_PID="${2:-0}"
+	OC_PTY_STATE="${3:-unknown}"
+}
+
+_oc_start_error() {
+	# 只记录分类，原始命令输出留在本机日志。
+	printf '%s\n' "$1" > /var/run/openclaw-start.error
+	logger -t openclaw "$2"
+	echo "$2"
+}
+
 start_service() {
 local enabled port bind pty_port
 config_load openclaw
@@ -310,35 +336,46 @@ config_get enabled main enabled "0"
 config_get port main port "18789"
 config_get bind main bind "lan"
 config_get pty_port main pty_port "18793"
+rm -f /var/run/openclaw-start.error
 
 [ "$enabled" = "1" ] || {
 echo "openclaw 已禁用。请在 /etc/config/openclaw 中设置 enabled 为 1"
 return 0
 }
 
-# 检查 Node.js
-if [ ! -x "$NODE_BIN" ]; then
-echo "未找到 Node.js: $NODE_BIN"
-echo "请运行: openclaw-env setup"
-return 1
+if [ "${OC_PATH_INVALID:-0}" = 1 ]; then
+	_oc_start_error invalid_path "安装路径无效，请检查 openclaw.main.install_path"
+	return 1
 fi
-if command -v oc_assert_node_min_version >/dev/null 2>&1; then
-	oc_assert_node_min_version "$NODE_BIN" "$OC_NODE_MIN_VERSION" >/dev/null || {
-		echo "Node.js 版本过低，OpenClaw 需要 >= v${OC_NODE_MIN_VERSION}"
-		echo "请运行: openclaw-env node"
-		return 1
-	}
+_oc_fix_opt
+if [ ! -f "$NODE_BIN" ]; then
+	_oc_start_error node_missing "未找到 Node.js: $NODE_BIN，请运行 openclaw-env setup"
+	return 1
+fi
+if ! _oc_ensure_user_exec; then
+	_oc_start_error node_exec "服务用户启动检查失败。请运行 /etc/init.d/openclaw check_exec"
+	return 1
+fi
+if ! oc_assert_node_min_version "$NODE_BIN" "$OC_NODE_MIN_VERSION" >/dev/null; then
+	_oc_start_error node_version "Node.js 版本不可用，OpenClaw 需要 >= v${OC_NODE_MIN_VERSION}，请运行 openclaw-env node"
+	return 1
 fi
 
-# 检查 openclaw 入口
 local oc_entry
 oc_entry=$(get_oc_entry)
 if [ -z "$oc_entry" ]; then
-echo "OpenClaw 未安装。请运行: openclaw-env setup"
-return 1
+	_oc_start_error core_missing "OpenClaw 未安装。请运行 openclaw-env setup"
+	return 1
 fi
-
-	_oc_ensure_user_exec
+if [ "$port" = "$pty_port" ]; then
+	_oc_start_error same_port "网关和配置终端不能使用同一端口。"
+	return 1
+fi
+_oc_read_listeners "$port" "$pty_port"
+if [ "$OC_GW_STATE" = conflict ]; then
+	_oc_start_error port_conflict "网关端口 $port 已被其他进程占用，请更换端口。"
+	return 1
+fi
 
 	# 同步 UCI 到 JSON
 	sync_uci_to_json
@@ -543,22 +580,9 @@ if(changed){
 	# (属主必须等于进程 uid 或为 root)。root 身份运行 doctor 会把
 	# openclaw 属主的微信插件目录判为 suspicious ownership，进而自动
 	# 清理 plugins.allow / channels 中的微信配置。
+	# 与其它 CLI 共用服务身份和真实退出码。清理 PID 文件成功不代表修复成功。
 	_run_doctor_fix() {
-		local oc_entry="$1"
-		local _doc_cmd="cd \"${OC_DATA}\" && HOME=\"${OC_DATA}\" OPENCLAW_HOME=\"${OC_DATA}\" OPENCLAW_STATE_DIR=\"${OC_DATA}/.openclaw\" OPENCLAW_CONFIG_PATH=\"${CONFIG_FILE}\" NODE_ICU_DATA=\"${NODE_BASE}/share/icu\" OPENCLAW_SUPERVISOR_MODE=\"external\" OPENCLAW_SERVICE_REPAIR_POLICY=\"external\" \"${NODE_BIN}\" \"${oc_entry}\" doctor --fix"
-		if id openclaw >/dev/null 2>&1; then
-			if command -v su >/dev/null 2>&1; then
-				su -s /bin/sh openclaw -c "${_doc_cmd}" >/dev/null 2>&1
-			elif command -v runuser >/dev/null 2>&1; then
-				runuser -u openclaw -- sh -c "${_doc_cmd}" >/dev/null 2>&1
-			else
-				(cd "${OC_DATA}" 2>/dev/null || true; start-stop-daemon -S -m -p /tmp/openclaw-doctor.pid -c openclaw:openclaw -x /bin/sh -- -c "${_doc_cmd}" >/dev/null 2>&1)
-				rm -f /tmp/openclaw-doctor.pid 2>/dev/null || true
-			fi
-		else
-			# openclaw 用户不存在时退回 root 执行，保证迁移仍可运行
-			eval "${_doc_cmd}" >/dev/null 2>&1
-		fi
+		run_openclaw_cli_as_user "$1" doctor --fix >/dev/null 2>&1
 	}
 
 	_run_config_migration() {
@@ -567,7 +591,7 @@ if(changed){
 
 		# 获取当前 OpenClaw 版本号 (含补丁后缀，如 2026.7.1-2)
 		local current_ver=""
-		current_ver=$("$NODE_BIN" "$oc_entry" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?' | head -1)
+		current_ver=$(oc_installed_version "$NODE_BIN" "$oc_entry" || true)
 		[ -z "$current_ver" ] && current_ver="unknown"
 
 		# 检查标记文件
@@ -581,12 +605,7 @@ if(changed){
 		if [ "$current_ver" != "$last_ver" ]; then
 			logger -t openclaw "检测到版本变更 ($last_ver -> $current_ver)，执行配置迁移 (doctor --fix)..."
 			if _run_doctor_fix "$oc_entry"; then
-				local _val_cmd="cd \"${OC_DATA}\" && HOME=\"${OC_DATA}\" OPENCLAW_HOME=\"${OC_DATA}\" OPENCLAW_STATE_DIR=\"${OC_DATA}/.openclaw\" OPENCLAW_CONFIG_PATH=\"${CONFIG_FILE}\" NODE_ICU_DATA=\"${NODE_BASE}/share/icu\" OPENCLAW_SUPERVISOR_MODE=\"external\" OPENCLAW_SERVICE_REPAIR_POLICY=\"external\" \"${NODE_BIN}\" \"${oc_entry}\" config validate --json"
-				local _val_ok=0
-				if run_openclaw_cli_as_user "$oc_entry" config validate --json >/dev/null 2>&1 || eval "${_val_cmd}" >/dev/null 2>&1; then
-					_val_ok=1
-				fi
-				if [ "$_val_ok" -eq 1 ]; then
+				if run_openclaw_cli_as_user "$oc_entry" config validate --json >/dev/null 2>&1; then
 					# _ensure_critical_config / _sync_token_after_doctor 在本函数之后才定义，
 					# 且迁移结束后会无条件执行，此处不再提前调用 (旧版会输出 "not found")
 					echo "$current_ver" > "$version_marker" 2>/dev/null
@@ -732,46 +751,6 @@ esac
 local gw_token
 gw_token=$(uci -q get openclaw.main.token || echo "")
 
-# 确保网关端口未被残留进程占用 (防止 restart 时 crash loop)
-# v2026.3.14 优化: 快速轮询 + 批量 kill
-_ensure_port_free() {
-	local p="$1"
-	local i=0 max_wait=10  # 10 * 0.2 = 2 秒
-	
-	# 先检查端口是否已被占用
-	if command -v ss >/dev/null 2>&1; then
-		ss -tulnp 2>/dev/null | grep -q ":${p} " || return 0
-	else
-		netstat -tulnp 2>/dev/null | grep -q ":${p} " || return 0
-	fi
-	
-	# 端口被占用，尝试清理
-	for occ_pid in $(_oc_gateway_pids); do
-		kill "$occ_pid" 2>/dev/null
-	done
-	
-	while [ $i -lt $max_wait ]; do
-		if command -v ss >/dev/null 2>&1; then
-			ss -tulnp 2>/dev/null | grep -q ":${p} " || return 0
-		else
-			netstat -tulnp 2>/dev/null | grep -q ":${p} " || return 0
-		fi
-		usleep 200000 2>/dev/null || sleep 1
-		i=$((i + 1))
-	done
-	
-	# 最后手段: SIGKILL
-	local port_pid=""
-	if command -v ss >/dev/null 2>&1; then
-		port_pid=$(ss -tulnp 2>/dev/null | grep ":${p} " | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)
-	else
-		port_pid=$(netstat -tulnp 2>/dev/null | grep ":${p} " | awk '{print $7}' | cut -d'/' -f1 | grep -E '^[0-9]+$' | head -n 1)
-	fi
-	[ -n "$port_pid" ] && kill -9 "$port_pid" 2>/dev/null && usleep 300000 2>/dev/null
-	return 0
-}
-_ensure_port_free "$port"
-
 # Node 22 原生编译缓存。OpenClaw 主入口在路由器上首次 import/compile 较慢；
 # 保留该缓存可以显著缩短后续重启时 gateway 第一条日志前的等待时间。
 local node_compile_cache="/tmp/openclaw-node-compile-cache"
@@ -821,6 +800,12 @@ procd_set_param stderr 1
 procd_set_param pidfile /var/run/openclaw.pid
 procd_close_instance
 
+# 配置终端冲突不影响网关，不要让 procd 反复拉起一个无法监听的实例。
+if [ "$OC_PTY_STATE" = conflict ]; then
+	logger -t openclaw "配置终端端口 $pty_port 已被其他进程占用，请更换端口。"
+	return 0
+fi
+
 # 启动 Web PTY 配置终端 (辅助服务)
 # 复用已有 PTY token，只在不存在时才生成新的
 # 这样避免服务重启时 PTY WebSocket 连接因 token 变化而断开
@@ -856,25 +841,6 @@ procd_set_param pidfile /var/run/openclaw-pty.pid
 procd_close_instance
 }
 
-# pgrep -f 只做子串匹配，"openclaw.*gateway.*run" 会命中命令行恰好含这些词的无关进程
-# (管理员的 logread | grep、LuCI 状态轮询里的 sh -c ... gateway.running)。这里再核对 argv:
-# 只认 openclaw-gateway 子进程标题，或 argv0 为 node 且带 "gateway run" 的主进程。
-_oc_gateway_pids() {
-	local _pid _cmd
-	for _pid in $(pgrep -f "openclaw" 2>/dev/null); do
-		[ "$_pid" = "$$" ] && continue
-		_cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null) || continue
-		case "$_cmd" in
-			"openclaw-gateway"|"openclaw-gateway "*) echo "$_pid" ;;
-			*" gateway run"*)
-				case "${_cmd%% *}" in
-					*/node|node) echo "$_pid" ;;
-				esac
-				;;
-		esac
-	done
-}
-
 _oc_path_ancestors() {
 	local _p="$1"
 	while [ -n "$_p" ] && [ "$_p" != "/" ]; do
@@ -883,40 +849,73 @@ _oc_path_ancestors() {
 	done
 }
 
-# procd 以 openclaw 用户 exec Node。安装路径上任何一级目录不允许其他用户进入时 exec 失败，
-# procd 只记下退出码 127，日志里没有原因 (#114)。启动前为这些目录补上 o+x
-# (只能进入、不能列目录)，再以 openclaw 用户实测一次，失败就把原因写进日志。
+# #114：procd 在切换账号、用户组或执行程序失败时都可能返回 127。
+# 先以服务用户执行，只有确认失败时才检查路径；check_exec 模式不改任何权限。
 _oc_ensure_user_exec() {
-	local _d _owner _mode _out _rc _pidf
-	id -u openclaw >/dev/null 2>&1 || return 0
-	for _d in $( { _oc_path_ancestors "${NODE_BASE}/bin"; _oc_path_ancestors "$OC_GLOBAL"; _oc_path_ancestors "$OC_DATA"; } | sort -u); do
-		[ -d "$_d" ] || continue
-		set -- $(ls -ld "$_d" 2>/dev/null)
-		_mode="$1"
-		_owner="$3"
-		[ "$_owner" = "openclaw" ] && continue
-		case "$_mode" in
-			?????????x|?????????t) ;;
-			*)
-				chmod o+x "$_d" 2>/dev/null &&
-					logger -t openclaw "已为 $_d 补上其他用户的进入权限 (o+x)，否则 openclaw 用户无法启动 Node"
-				;;
-		esac
-	done
-	_pidf="/tmp/openclaw-exec-probe-$$.pid"
-	_out=$(start-stop-daemon -S -m -p "$_pidf" -c openclaw:openclaw -x "$NODE_BIN" -- --version 2>&1)
-	_rc=$?
-	rm -f "$_pidf"
-	if [ "$_rc" -ne 0 ]; then
-		logger -t openclaw "openclaw 用户无法执行 $NODE_BIN (退出码 $_rc): $_out。请检查安装路径各级目录的权限，以及所在分区是否以 noexec 挂载"
-		echo "openclaw 用户无法执行 $NODE_BIN (退出码 $_rc)，详见 logread -e openclaw"
+	local _d _owner _mode _out _rc=0 _changed=0 _check="${1:-}"
+	if ! id -u openclaw >/dev/null 2>&1; then
+		echo "未找到 openclaw 服务用户，请重新安装插件。"
+		return 1
 	fi
+	_out=$(_oc_user_node --version 2>&1) || _rc=$?
+	if [ "$_rc" -ne 0 ] && [ "$_check" != check ]; then
+		# 只尝试修复 Node 所在路径的进入权限，不动数据目录、用户主目录或符号链接。
+		for _d in $(_oc_path_ancestors "${NODE_BASE}/bin"); do
+			[ -d "$_d" ] && [ ! -L "$_d" ] || continue
+			case "$_d" in /root|/root/*|/home|/home/*) continue ;; esac
+			set -- $(ls -ld "$_d" 2>/dev/null)
+			_mode="$1"
+			_owner="$3"
+			[ "$_owner" = root ] || continue
+			case "$_mode" in
+				?????????x|?????????t) continue ;;
+			esac
+			if chmod o+x "$_d" 2>/dev/null; then
+				_changed=1
+				logger -t openclaw "已为 $_d 补上进入权限 (o+x)"
+			fi
+		done
+		if [ "$_changed" = 1 ]; then
+			_rc=0
+			_out=$(_oc_user_node --version 2>&1) || _rc=$?
+		fi
+	fi
+	if [ "$_rc" -ne 0 ]; then
+		[ "$_check" = check ] || logger -t openclaw "openclaw 用户无法执行 $NODE_BIN (退出码 $_rc): ${_out}。请检查账号、路径权限、依赖及挂载选项。"
+		echo "openclaw 用户无法执行 $NODE_BIN (退出码 $_rc): ${_out}"
+		return 1
+	fi
+	[ "$_check" != check ] || echo "openclaw 用户执行 Node.js 成功：${_out}"
 	return 0
+}
+
+check_exec() {
+	[ "${OC_PATH_INVALID:-0}" != 1 ] || { echo "安装路径无效，请检查 openclaw.main.install_path"; return 1; }
+	echo "架构：$(uname -m)"
+	id openclaw 2>/dev/null || true
+	local _d
+	for _d in $(_oc_path_ancestors "${NODE_BASE}/bin"); do
+		ls -ld "$_d" 2>/dev/null || echo "目录不存在：$_d"
+	done
+	ls -l "$NODE_BIN" 2>/dev/null || echo "文件不存在：$NODE_BIN"
+	awk -v p="$NODE_BIN" '
+		($2 == "/" || index(p, $2 "/") == 1) && length($2) >= n {
+			n = length($2); path = $2; mode = (("," $4 ",") ~ /,noexec,/) ? "noexec" : "exec"
+		}
+		END { if (n) print "挂载点：" path " (" mode ")" }
+	' /proc/mounts 2>/dev/null
+	_oc_ensure_user_exec check
 }
 
 # BusyBox pgrep 没有 -u (1.37 实测)，服务用户的进程按 /proc 属主枚举
 _oc_user_pids() {
-	ls -ld /proc/[0-9]* 2>/dev/null | awk '$3 == "openclaw" { p = $NF; sub(".*/", "", p); print p }'
+	local _pid
+	ls -ld /proc/[0-9]* 2>/dev/null | awk '$3 == "openclaw" { p = $NF; sub(".*/", "", p); print p }' |
+	while read -r _pid; do
+		# 同一服务账号也能运行其它配置实例，只回收本数据目录下的写进程。
+		[ -r "/proc/$_pid/environ" ] || continue
+		tr '\0' '\n' < "/proc/$_pid/environ" 2>/dev/null | grep -Fxq "OPENCLAW_STATE_DIR=$OC_DATA/.openclaw" && echo "$_pid"
+	done
 }
 
 # 端口释放不代表子进程已退出 (可能还在写 SQLite)，先 TERM，最多等 3 秒再 KILL
@@ -934,68 +933,19 @@ _oc_stop_user_procs() {
 	done
 }
 
+# rc.common 会在 stop_service 和 service_stopped 之间注销 procd 实例。
+# 必须等注销后再收尾，避免清理时 procd 又拉起网关。绝不按端口杀进程。
 stop_service() {
-# procd 会自动停止它管理的主进程 (openclaw)
-# 但 openclaw 会 fork 出 openclaw-gateway 子进程实际监听端口
-# procd 不一定能正确追踪并杀掉子进程树，需要手动清理
+	OC_STOP_INSTANCE="$1"
+	[ "$1" = pty ] || rm -f /var/run/openclaw-start.error
+	return 0
+}
 
-local port
-port=$(uci -q get openclaw.main.port || echo "18789")
-
-# v2026.3.14 优化: 快速终止进程树，减少等待时间
-# 1) 先获取所有相关 PID
-local gw_pids=""
-gw_pids=$(_oc_gateway_pids)
-
-# 2) 同时发送 SIGTERM 给所有进程
-for pid in $gw_pids; do
-	[ -n "$pid" ] && kill "$pid" 2>/dev/null
-done
-
-# 3) 快速轮询等待端口释放 (200ms 间隔，最多 3 秒)
-local wait_count=0
-local max_wait=15  # 15 * 0.2 = 3 秒
-while [ $wait_count -lt $max_wait ]; do
-	if command -v ss >/dev/null 2>&1; then
-		ss -tulnp 2>/dev/null | grep -q ":${port} " || break
-	else
-		netstat -tulnp 2>/dev/null | grep -q ":${port} " || break
+service_stopped() {
+	[ "${OC_STOP_INSTANCE:-}" != pty ] || return 0
+	if id -u openclaw >/dev/null 2>&1; then
+		_oc_stop_user_procs
 	fi
-	usleep 200000 2>/dev/null || sleep 1
-	wait_count=$((wait_count + 1))
-done
-
-# 4) 如果端口仍被占用，强制 SIGKILL
-if [ $wait_count -ge $max_wait ]; then
-        local port_pid=""
-        if command -v ss >/dev/null 2>&1; then
-                port_pid=$(ss -tulnp 2>/dev/null | grep ":${port} " | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)
-        else
-                port_pid=$(netstat -tulnp 2>/dev/null | grep ":${port} " | awk '{print $7}' | cut -d'/' -f1 | grep -E '^[0-9]+$' | head -n 1)
-        fi
-        if [ -n "$port_pid" ]; then
-                kill -9 "$port_pid" 2>/dev/null
-                # 等待内核回收 (缩短到 0.5 秒)
-                usleep 500000 2>/dev/null || sleep 1
-        fi
-fi
-
-# 5) 终极保险：使用暴力匹配端口杀死该名下任何相关占用进程
-local _pty_port=$(uci -q get openclaw.main.pty_port || echo "18793")
-for _p in "$port" "$_pty_port"; do
-        local _spid=""
-        if command -v ss >/dev/null 2>&1; then
-                _spid=$(ss -tulnp 2>/dev/null | grep ":${_p} " | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)
-        else
-                _spid=$(netstat -tulnp 2>/dev/null | grep ":${_p} " | awk '{print $7}' | cut -d'/' -f1 | grep -E '^[0-9]+$' | head -n 1)
-        fi
-        [ -n "$_spid" ] && kill -9 "$_spid" 2>/dev/null || true
-done
-
-# 6) 清理该特定系统用户下任何悬挂或离群孤儿进程
-if getent passwd openclaw >/dev/null 2>&1 || grep -q '^openclaw:' /etc/passwd 2>/dev/null; then
-        _oc_stop_user_procs
-fi
 }
 
 service_triggers() {
@@ -1015,76 +965,36 @@ echo "正在调用 openclaw-env setup..."
 /usr/bin/openclaw-env setup
 }
 
-restart_gateway() {
-# 仅重启 Gateway 进程，通过 kill 触发 procd respawn
-# 绝对不能调用 start_service，否则会重启 PTY 实例
-
-local lock_dir="/tmp/openclaw-restart-gateway.lock"
-if ! mkdir "$lock_dir" 2>/dev/null; then
-	logger -t openclaw "restart_gateway 已在执行，跳过重复请求"
-	return 0
-fi
-
-local port
-port=$(uci -q get openclaw.main.port || echo "18789")
-logger -t openclaw "restart_gateway: 正在重启 Gateway"
-
-# v2026.3.14 优化: 快速终止并重启
-# 1) 同时获取端口 PID 和 procd 管理的 PID
-local port_pid="" gw_pid=""
-if command -v ss >/dev/null 2>&1; then
-	port_pid=$(ss -tulnp 2>/dev/null | grep ":${port} " | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)
-else
-	port_pid=$(netstat -tulnp 2>/dev/null | grep ":${port} " | sed -n 's|.* \([0-9]*\)/.*|\1|p' | head -1)
-fi
-gw_pid=$(ubus call service list '{"name":"openclaw"}' 2>/dev/null | \
-	jsonfilter -e '$.openclaw.instances.gateway.pid' 2>/dev/null) || true
-
-# 2) OpenClaw 支持 SIGUSR1 触发 in-process restart。
-#    这比 SIGTERM/procd respawn 快很多，并能避免 stop 路径默认 25 秒 shutdown timeout。
-#    注意要发给实际监听端口的 gateway 子进程，而不是 procd 记录的 node 父进程。
-if [ -n "$port_pid" ] && kill -0 "$port_pid" 2>/dev/null; then
-	kill -USR1 "$port_pid" 2>/dev/null && {
-		logger -t openclaw "restart_gateway: 已通过 SIGUSR1 请求 Gateway 快速重载"
-		rmdir "$lock_dir" 2>/dev/null || true
+restart_gateway() (
+	# 仅重载本实例。锁在子 shell 退出时释放，不修改 rc.common 的 trap。
+	local lock_dir="/tmp/openclaw-restart-gateway.lock" port pty_port
+	if ! mkdir "$lock_dir" 2>/dev/null; then
+		logger -t openclaw "restart_gateway 已在执行，跳过重复请求"
 		return 0
-	}
-fi
-
-# 3) SIGUSR1 不可用时，回退到旧的 TERM + procd respawn 路径
-[ -n "$port_pid" ] && kill "$port_pid" 2>/dev/null
-[ -n "$gw_pid" ] && kill -0 "$gw_pid" 2>/dev/null && kill "$gw_pid" 2>/dev/null
-
-# 4) 兜底: kill 所有残留进程
-for pid in $(_oc_gateway_pids); do
-	kill "$pid" 2>/dev/null
-done
-
-# 5) 快速轮询等待端口释放 (200ms 间隔，最多 2 秒)
-local wait_count=0
-while [ $wait_count -lt 10 ]; do
-	if command -v ss >/dev/null 2>&1; then
-		ss -tulnp 2>/dev/null | grep -q ":${port} " || break
-	else
-		netstat -tulnp 2>/dev/null | grep -q ":${port} " || break
 	fi
-	usleep 200000 2>/dev/null || sleep 1
-	wait_count=$((wait_count + 1))
-done
-
-# 6) 如果端口仍被占用，强制 SIGKILL
-if [ $wait_count -ge 10 ]; then
-	[ -n "$port_pid" ] && kill -9 "$port_pid" 2>/dev/null
-	usleep 300000 2>/dev/null || sleep 1
-fi
-
-# 7) 如果 procd 中没有 gateway 服务注册，调用 start
-if [ -z "$gw_pid" ]; then
-	/etc/init.d/openclaw start >/dev/null 2>&1
-fi
-# 如果 gw_pid 存在，procd respawn 会自动重启 gateway
-rmdir "$lock_dir" 2>/dev/null || true
-}
+	trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+	port=$(uci -q get openclaw.main.port || echo 18789)
+	pty_port=$(uci -q get openclaw.main.pty_port || echo 18793)
+	_oc_read_listeners "$port" "$pty_port"
+	case "$OC_GW_STATE" in
+		conflict)
+			logger -t openclaw "网关端口 $port 属于其他进程，已取消重载"
+			return 1
+			;;
+		running)
+			# SIGUSR1 只发给核对过可执行路径和参数的监听进程。
+			if [ "$OC_GW_PID" -gt 1 ] && kill -USR1 "$OC_GW_PID" 2>/dev/null; then
+				logger -t openclaw "已请求 Gateway 快速重载"
+				return 0
+			fi
+			;;
+	esac
+	if service_running gateway; then
+		procd_send_signal openclaw gateway 15
+	else
+		/etc/init.d/openclaw start
+	fi
+)
 
 status_service() {
 local port pty_port enabled
@@ -1106,37 +1016,20 @@ local oc_entry
 oc_entry=$(get_oc_entry)
 if [ -n "$oc_entry" ]; then
 local ver
-ver=$("$NODE_BIN" "$oc_entry" --version 2>/dev/null | tr -d '[:space:]')
+ver=$(oc_installed_version "$NODE_BIN" "$oc_entry" || true)
 echo "OpenClaw: v${ver:-未知}"
 else
 echo "OpenClaw: 未安装"
 fi
 
-# 端口检测函数 (ss 优先, 回退 netstat)
-_check_port() {
-	local p="$1"
-	if command -v ss >/dev/null 2>&1; then
-		ss -tulnp 2>/dev/null | grep -q ":${p} "
-	else
-		netstat -tulnp 2>/dev/null | grep -q ":${p} "
-	fi
-}
-
-_get_pid_by_port() {
-	local p="$1"
-	if command -v ss >/dev/null 2>&1; then
-		ss -tulnp 2>/dev/null | grep ":${p} " | head -1 | sed -n 's/.*pid=\([0-9]*\).*/\1/p'
-	else
-		netstat -tulnp 2>/dev/null | grep ":${p} " | head -1 | sed 's|.* \([0-9]*\)/.*|\1|'
-	fi
-}
-
-# Gateway port
-if _check_port "$port"; then
+_oc_read_listeners "$port" "$pty_port"
+if [ "$OC_GW_STATE" = conflict ]; then
+	echo "网关:     端口 $port 已被其他进程占用"
+elif [ "$OC_GW_STATE" = unknown ]; then
+	echo "网关:     无法核实端口 $port 的监听进程"
+elif [ "$OC_GW_STATE" = running ]; then
 echo "网关:     运行中 (端口 $port)"
-# PID
-local pid
-pid=$(_get_pid_by_port "$port")
+local pid="$OC_GW_PID"
 if [ -n "$pid" ]; then
 echo "进程ID:   $pid"
 # Memory
@@ -1168,6 +1061,8 @@ pidfile_stale=0
 crash_loop=$(logread 2>/dev/null | grep -E 'Instance openclaw::gateway.*crash loop' | tail -1)
 if [ "$enabled" != "1" ]; then
 	echo "网关:     已禁用"
+elif [ -s /var/run/openclaw-start.error ]; then
+	echo "网关:     启动检查失败 ($(cat /var/run/openclaw-start.error))，请运行 /etc/init.d/openclaw check_exec 并查看 logread -e openclaw"
 elif [ -n "$procd_exit" ] && [ "$procd_exit" != "0" ] && [ "$procd_running" != "true" ]; then
 	echo "网关:     启动失败 (退出码 $procd_exit)"
 elif [ -n "$crash_loop" ] && [ "$pidfile_stale" = "1" ] && [ "$procd_running" != "true" ] && [ "$procd_pid_alive" != "1" ]; then
@@ -1181,7 +1076,11 @@ fi
 fi
 
 # PTY port
-if _check_port "$pty_port"; then
+if [ "$OC_PTY_STATE" = conflict ]; then
+echo "Web PTY:  端口 $pty_port 已被其他进程占用"
+elif [ "$OC_PTY_STATE" = unknown ]; then
+echo "Web PTY:  无法核实端口 $pty_port 的监听进程"
+elif [ "$OC_PTY_STATE" = running ]; then
 echo "Web PTY:  运行中 (端口 $pty_port)"
 else
 echo "Web PTY:  已停止"

@@ -6,7 +6,8 @@
 # 这里复用统一路径解析，兼容用户误填 /mnt/data/openclaw 的情况。
 [ -r /usr/libexec/openclaw-paths.sh ] && . /usr/libexec/openclaw-paths.sh
 OC_CONFIGURED_PATH="$(uci -q get openclaw.main.install_path 2>/dev/null || echo '/opt')"
-if command -v oc_load_paths >/dev/null 2>&1 && oc_load_paths "$OC_CONFIGURED_PATH"; then
+if command -v oc_load_paths >/dev/null 2>&1; then
+	oc_load_paths "$OC_CONFIGURED_PATH" || { echo "安装路径无效，请检查 openclaw.main.install_path" >&2; exit 1; }
 	OC_BASE_PATH="$OPENCLAW_INSTALL_PATH"
 	OC_INSTALL_PATH="$OC_ROOT"
 else

@@ -29,4 +29,9 @@ eq(paths.normalize_install_path("/"), nil, "root rejected")
 eq(paths.is_safe_openclaw_root("/mnt/data/openclaw"), true, "safe root")
 eq(paths.is_safe_openclaw_root("/mnt/data"), false, "unsafe root")
 
+for _, v in ipairs({"/mnt/../opt", "/mnt/./usb", "/mnt//usb", "/mnt/*", "/mnt/?", "/mnt/[ab]", "/mnt/a:b", "/mnt/a\\b", "/mnt/usb\n", "/mnt/usb/openclaw/openclaw"}) do
+	eq(paths.normalize_install_path(v), nil, "拒绝歧义路径 " .. v)
+end
+eq(paths.is_safe_openclaw_root("/mnt/../openclaw"), false, "拒绝父目录")
+check("/mnt/存储-1/ai", "/mnt/存储-1/ai", "/mnt/存储-1/ai/openclaw")
 print("ok")

@@ -22,22 +22,13 @@ check_port_listening() {
 		netstat -tln 2>/dev/null | grep -q ":${p} "
 	fi
 }
-# get_pid_by_port <port> — 获取监听指定端口的进程 PID
-get_pid_by_port() {
-	local p="$1"
-	if command -v ss >/dev/null 2>&1; then
-		ss -tlnp 2>/dev/null | grep ":${p} " | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1
-	else
-		netstat -tlnp 2>/dev/null | grep ":${p} " | sed -n 's|.* \([0-9]*\)/.*|\1|p' | head -1
-	fi
-}
-
 # ── 路径 (OpenWrt 适配，支持自定义安装路径) ──
 # 从 UCI 配置读取自定义路径，环境变量可覆盖。
 # 注意 OC_INSTALL_PATH 历史上被当作“基础路径”传入，统一解析后再展开到 openclaw 根目录。
 [ -r /usr/libexec/openclaw-paths.sh ] && . /usr/libexec/openclaw-paths.sh
 OC_CONFIGURED_PATH="${OC_INSTALL_PATH:-$(uci -q get openclaw.main.install_path 2>/dev/null || echo '/opt')}"
-if command -v oc_load_paths >/dev/null 2>&1 && oc_load_paths "$OC_CONFIGURED_PATH"; then
+if command -v oc_load_paths >/dev/null 2>&1; then
+	oc_load_paths "$OC_CONFIGURED_PATH" || { echo "安装路径无效，请检查 openclaw.main.install_path" >&2; exit 1; }
 	OC_INSTALL_PATH="$OC_ROOT"
 else
 	OC_BASE_PATH="${OC_CONFIGURED_PATH%/}"
@@ -1874,20 +1865,9 @@ reset_to_defaults() {
 				echo ""
 				echo -e "  ${CYAN}[1/5] 停止 Gateway...${NC}"
 				# 只停止 gateway 实例, 不能停 pty (否则会断开当前终端连接)
-				local gw_pid=""
-				gw_pid=$(ubus call service list '{"name":"openclaw"}' 2>/dev/null | jsonfilter -e '$.openclaw.instances.gateway.pid' 2>/dev/null) || true
-				if [ -n "$gw_pid" ] && kill -0 "$gw_pid" 2>/dev/null; then
-					kill "$gw_pid" 2>/dev/null || true
-					sleep 2
-				else
-					# 按端口查找 gateway 进程
-					local gw_port_cur=$(json_get gateway.port)
-					gw_port_cur=${gw_port_cur:-18789}
-					local gw_pid2=$(get_pid_by_port "$gw_port_cur")
-					if [ -n "$gw_pid2" ]; then
-						kill "$gw_pid2" 2>/dev/null || true
-						sleep 2
-					fi
+				if ! /etc/init.d/openclaw stop gateway >/dev/null 2>&1; then
+					echo -e "  ${RED}无法停止网关，已取消重置。${NC}"
+					return 1
 				fi
 				echo -e "  ${GREEN}   Gateway 已停止${NC}"
 

@@ -23,8 +23,10 @@ if grep -rnE 'pgrep( -[a-zA-Z]+)* -u[ =]|(^|[^a-z_-])pkill( |$)' \
 fi
 grep -q "openclaw-\[w\]eixin" "$CONTROLLER" \
 	|| fail "wechat login cleanup must not match the shell running it"
-grep -q 'ls -ld /proc/\[0-9\]\* 2>/dev/null | awk .*xargs -r kill -9' "$CONTROLLER" \
-	|| fail "uninstall must enumerate service user processes through /proc"
+uninstall=$(sed -n '/^function action_uninstall()/,/^end$/p' "$CONTROLLER")
+printf '%s' "$uninstall" | grep -q '/etc/init.d/openclaw stop' || fail "卸载应先注销服务实例"
+if printf '%s' "$uninstall" | grep -Eq 'netstat|ss -|kill -9'; then fail "卸载不可按端口杀进程"; fi
+grep -q '^service_stopped()' "$INITD" || fail "必须在 procd 注销后再清理残留"
 
 # ── 行为: 从 init.d 取出真实函数执行 ──
 WORK=$(mktemp -d)
@@ -37,7 +39,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-sed -n '/^_oc_user_pids()/,/^}/p; /^_oc_stop_user_procs()/,/^}/p' "$INITD" > "$WORK/funcs.sh"
+sed -n '/^_oc_user_pids()/,/^}/p; /^_oc_stop_user_procs()/,/^}/p' "$INITD" | sed 's|"/proc/|"$FIXTURE_PROC/|g' > "$WORK/funcs.sh"
 grep -q '_oc_stop_user_procs' "$WORK/funcs.sh" || fail "init.d must define _oc_stop_user_procs"
 
 # 双重 fork 交给 init 回收，否则已退出的进程是僵尸，kill -0 仍会成功
@@ -48,6 +50,12 @@ GENTLE=$(cat "$WORK/gentle.pid")
 STUBBORN=$(cat "$WORK/stubborn.pid")
 BYSTANDER=$(cat "$WORK/bystander.pid")
 
+export FIXTURE_PROC="$WORK/proc" OC_DATA="$WORK/data"
+for p in "$GENTLE" "$STUBBORN" "$BYSTANDER"; do
+	mkdir -p "$FIXTURE_PROC/$p"
+	printf 'OPENCLAW_STATE_DIR=%s/.openclaw\0' "$OC_DATA" > "$FIXTURE_PROC/$p/environ"
+done
+printf 'OPENCLAW_STATE_DIR=/other/.openclaw\0' > "$FIXTURE_PROC/$BYSTANDER/environ"
 mkdir -p "$WORK/bin"
 cat > "$WORK/bin/ls" <<EOF
 #!/bin/sh
@@ -55,7 +63,7 @@ cat > "$WORK/bin/ls" <<EOF
 for p in $GENTLE $STUBBORN; do
 	kill -0 "\$p" 2>/dev/null && echo "dr-xr-xr-x 9 openclaw openclaw 0 Nov  2 16:00 /proc/\$p"
 done
-echo "dr-xr-xr-x 9 root root 0 Nov  2 16:00 /proc/$BYSTANDER"
+echo "dr-xr-xr-x 9 openclaw openclaw 0 Nov  2 16:00 /proc/$BYSTANDER"
 exit 0
 EOF
 chmod +x "$WORK/bin/ls"
@@ -70,6 +78,6 @@ PATH="$WORK/bin:$PATH" sh -c '. "$1"; _oc_stop_user_procs' sh "$WORK/funcs.sh"
 sleep 1
 if kill -0 "$GENTLE" 2>/dev/null; then fail "service user process must receive SIGTERM"; fi
 if kill -0 "$STUBBORN" 2>/dev/null; then fail "process ignoring SIGTERM must be killed after the grace period"; fi
-kill -0 "$BYSTANDER" 2>/dev/null || fail "processes owned by other users must not be touched"
+kill -0 "$BYSTANDER" 2>/dev/null || fail "同账号下其它实例的进程不得被清理"
 
 echo "ok"

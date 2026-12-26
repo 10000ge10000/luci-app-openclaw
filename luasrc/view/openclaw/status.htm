@@ -136,15 +136,21 @@
 					gwEl.innerHTML = '<span class="oc-dot oc-dot-green"></span>监听中 :' + d.port;
 				} else if (d.gateway_starting) {
 					gwEl.innerHTML = '<span class="oc-dot oc-dot-gray"></span>初始化中，通常 20~40 秒；首次安装或负载较高时会更久...';
+				} else if (d.gateway_error) {
+					gwEl.textContent = d.gateway_error;
 				} else if (d.gateway_failed) {
 					gwEl.innerHTML = '<span class="oc-dot oc-dot-red"></span>启动失败，退出码 ' + (d.gateway_exit_code || '-') +
-						(String(d.gateway_exit_code) === '127' ? '（openclaw 用户无法执行 Node，多为安装路径某级目录权限不足或分区以 noexec 挂载，详见 logread -e openclaw）' : '');
+						(String(d.gateway_exit_code) === '127' ? '（请运行 /etc/init.d/openclaw check_exec 检查服务用户、Node 和路径权限）' : '');
 				} else {
 					gwEl.innerHTML = '<span class="oc-dot oc-dot-red"></span>未监听';
 				}
 
 				var ptyEl = document.getElementById('oc-st-pty');
-				if (d.pty_running) {
+				if (d.pty_conflict) {
+					ptyEl.textContent = '端口 ' + d.pty_port + ' 已被其他程序占用';
+				} else if (d.pty_unconfirmed) {
+					ptyEl.textContent = '无法核实监听进程';
+				} else if (d.pty_running) {
 					ptyEl.innerHTML = '<span class="oc-dot oc-dot-green"></span>监听中 :' + d.pty_port;
 				} else {
 					ptyEl.innerHTML = '<span class="oc-dot oc-dot-gray"></span>未监听';

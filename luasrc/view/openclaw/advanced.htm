@@ -255,7 +255,10 @@ local pty_token = uci:get("openclaw", "main", "pty_token") or ""
 		(new XHR()).get(statusUrl, null, function(x) {
 			try {
 				var d = JSON.parse(x.responseText);
-				if (d.pty_running) {
+				if (d.pty_conflict || d.pty_unconfirmed) {
+					if (statusTextEl) statusTextEl.textContent = '无法连接';
+					loading.textContent = d.pty_conflict ? '配置终端端口被其他程序占用。' : '无法核实配置终端的监听进程。';
+				} else if (d.pty_running) {
 					if (statusTextEl) statusTextEl.innerHTML = '<span style="color:#1a7f37;">● 运行中</span>';
 					showIframe();
 				} else {
@@ -264,8 +267,8 @@ local pty_token = uci:get("openclaw", "main", "pty_token") or ""
 						'<span style="font-size:12px;color:#999;">请先在「基本设置」中启用并启动服务。</span></div>';
 				}
 			} catch(e) {
-				if (statusTextEl) statusTextEl.textContent = '检测完成';
-				showIframe();
+				if (statusTextEl) statusTextEl.textContent = '查询失败';
+				loading.textContent = '未能确认终端服务状态，请刷新后重试。';
 			}
 		});
 	}

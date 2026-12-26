@@ -4,13 +4,19 @@ local function trim(value)
 	return (value or ""):gsub("^%s+", ""):gsub("%s+$", "")
 end
 
+local function ambiguous(raw)
+	return raw:find("//", 1, true) or (raw .. "/"):match("/%.%.?/") or
+		raw:match("[:\\*?%[%]]") or raw:match("/openclaw/openclaw$")
+end
+
 function M.normalize_install_path(value)
+	if value ~= nil and (type(value) ~= "string" or value:match("%c")) then return nil end
 	local raw = trim(value)
 	if raw == "" then raw = "/opt" end
 	raw = raw:gsub("/+$", "")
 	if raw == "" then raw = "/" end
 
-	if raw:sub(1, 1) ~= "/" then return nil end
+	if raw:sub(1, 1) ~= "/" or ambiguous(raw) then return nil end
 	if raw:match("[%s'\"`$;&|<>()]") then return nil end
 	if raw == "/" or raw == "/proc" or raw:match("^/proc/") or
 		raw == "/sys" or raw:match("^/sys/") or
@@ -53,7 +59,7 @@ function M.shellquote(value)
 end
 
 function M.is_safe_openclaw_root(value)
-	if type(value) ~= "string" or not value:match("/openclaw$") then return false end
+	if type(value) ~= "string" or ambiguous(value) or value:match("%c") or not value:match("/openclaw$") then return false end
 	if value == "/openclaw" or value == "/opt/openclaw" then return true end
 	if value:match("^/mnt/[^/]+/openclaw$") or value:match("^/media/[^/]+/openclaw$") then return true end
 	if value:match("^/srv/[^/]+/openclaw$") then return true end
