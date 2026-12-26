@@ -4,6 +4,7 @@
 # 用法: sh scripts/build_ipk.sh [output_dir]
 # ============================================================================
 set -e
+umask 022
 export COPYFILE_DISABLE=1
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -31,32 +32,26 @@ mkdir -p "$DATA_DIR"
 # UCI config
 mkdir -p "$DATA_DIR/etc/config"
 cp "$PKG_DIR/root/etc/config/openclaw" "$DATA_DIR/etc/config/"
-chmod 600 "$DATA_DIR/etc/config/openclaw"
 
 # UCI defaults
 mkdir -p "$DATA_DIR/etc/uci-defaults"
 cp "$PKG_DIR/root/etc/uci-defaults/99-openclaw" "$DATA_DIR/etc/uci-defaults/"
-chmod +x "$DATA_DIR/etc/uci-defaults/99-openclaw"
 
 # init.d
 mkdir -p "$DATA_DIR/etc/init.d"
 cp "$PKG_DIR/root/etc/init.d/openclaw" "$DATA_DIR/etc/init.d/"
-chmod +x "$DATA_DIR/etc/init.d/openclaw"
 
 # profile.d (v1.0.16+: 全局环境变量)
 mkdir -p "$DATA_DIR/etc/profile.d"
 cp "$PKG_DIR/root/etc/profile.d/openclaw.sh" "$DATA_DIR/etc/profile.d/"
-chmod +x "$DATA_DIR/etc/profile.d/openclaw.sh"
 
 # bin
 mkdir -p "$DATA_DIR/usr/bin"
 cp "$PKG_DIR/root/usr/bin/openclaw-env" "$DATA_DIR/usr/bin/"
-chmod +x "$DATA_DIR/usr/bin/openclaw-env"
 
 # shared shell helpers
 mkdir -p "$DATA_DIR/usr/libexec"
 cp "$PKG_DIR/root/usr/libexec/"*.sh "$DATA_DIR/usr/libexec/"
-chmod +x "$DATA_DIR/usr/libexec/"*.sh
 
 # LuCI controller
 mkdir -p "$DATA_DIR/usr/lib/lua/luci/controller"
@@ -82,7 +77,6 @@ cp "$PKG_DIR/root/usr/share/rpcd/acl.d/"*.json "$DATA_DIR/usr/share/rpcd/acl.d/"
 mkdir -p "$DATA_DIR/usr/share/openclaw"
 cp "$PKG_DIR/VERSION" "$DATA_DIR/usr/share/openclaw/VERSION"
 cp "$PKG_DIR/root/usr/share/openclaw/oc-config.sh" "$DATA_DIR/usr/share/openclaw/"
-chmod +x "$DATA_DIR/usr/share/openclaw/oc-config.sh"
 cp "$PKG_DIR/root/usr/share/openclaw/"*.js "$DATA_DIR/usr/share/openclaw/"
 # 共享数据文件: *.js 通配不会带上 .json，必须逐个显式复制
 # provider-catalog.json: Shell 与 JS 菜单共读的提供商目录; openclaw-compat.json: 通道与已验证版本
@@ -92,17 +86,24 @@ cp "$PKG_DIR/root/usr/share/openclaw/openclaw-compat.json" "$DATA_DIR/usr/share/
 # Web PTY UI
 cp -r "$PKG_DIR/root/usr/share/openclaw/ui" "$DATA_DIR/usr/share/openclaw/"
 
-# profile.d 环境变量脚本 (v1.0.16+)
-mkdir -p "$DATA_DIR/etc/profile.d"
-cp "$PKG_DIR/root/etc/profile.d/openclaw.sh" "$DATA_DIR/etc/profile.d/"
-chmod +x "$DATA_DIR/etc/profile.d/openclaw.sh"
-
-# 计算安装大小
-INSTALLED_SIZE=$(du -sk "$DATA_DIR" | awk '{print $1}')
+# 共享盘可能把所有文件都显示成可执行。显式采用 SDK 的 INSTALL_BIN、
+# INSTALL_DATA 和 INSTALL_CONF 权限，不继承宿主机权限或 umask。
+find "$DATA_DIR" -type d -exec chmod 0755 {} +
+find "$DATA_DIR" -type f -exec chmod 0644 {} +
+chmod 0600 "$DATA_DIR/etc/config/openclaw"
+chmod 0755 "$DATA_DIR/etc/uci-defaults/99-openclaw" "$DATA_DIR/etc/init.d/openclaw" \
+	"$DATA_DIR/usr/bin/openclaw-env" "$DATA_DIR/usr/libexec/"*.sh \
+	"$DATA_DIR/usr/share/openclaw/oc-config.sh" \
+	"$DATA_DIR/usr/share/openclaw/oc-config-interactive.js" \
+	"$DATA_DIR/usr/share/openclaw/openclaw-package-contract.js"
 
 # 强制 data.tar.gz 内文件归属为 root:root，避免 GitHub runner / 本地构建用户
 # 的 UID/GID 泄漏到用户机器（例如安装后出现 1001:1001）。
 (cd "$DATA_DIR" && tar --owner=0 --group=0 --numeric-owner -czf "$STAGING/data.tar.gz" .)
+
+# 与 OpenWrt scripts/ipkg-build 一致，Installed-Size 使用解压后的 tar 字节数。
+INSTALLED_SIZE=$(gzip -dc "$STAGING/data.tar.gz" | wc -c | tr -d '[:space:]')
+[ "$INSTALLED_SIZE" -gt 0 ] || exit 1
 
 # ── 构建 control.tar.gz ──
 CTRL_DIR="$STAGING/control"
@@ -246,7 +247,7 @@ echo ""
 echo "=== 构建完成 ==="
 echo "输出文件: $IPK_FILE"
 echo "文件大小: ${IPK_SIZE} bytes"
-echo "安装大小: ${INSTALLED_SIZE} KB"
+echo "安装大小: ${INSTALLED_SIZE} bytes"
 echo ""
 echo "安装方法: opkg install ${PKG_NAME}_${PKG_VERSION}-${PKG_RELEASE}_all.ipk"
 

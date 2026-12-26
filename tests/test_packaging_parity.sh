@@ -151,12 +151,12 @@ done
 # 构建失败、缺文件、错误属主均应使测试失败，不能把打包错误当成跳过。
 BUILD_TMP=$(mktemp -d)
 trap 'rm -rf "$BUILD_TMP"' EXIT INT TERM
-sh "$IPK" "$BUILD_TMP" > "$BUILD_TMP/build.log" 2>&1 || {
+(umask 077; sh "$IPK" "$BUILD_TMP") > "$BUILD_TMP/build.log" 2>&1 || {
 	cat "$BUILD_TMP/build.log" >&2
 	fail "构建 .ipk 或 .run 失败"
 }
 python3 - "$BUILD_TMP" "$REPO_ROOT" <<'PYTEST'
-import hashlib, io, pathlib, sys, tarfile
+import gzip, hashlib, io, pathlib, re, sys, tarfile
 out, repo = map(pathlib.Path, sys.argv[1:])
 version = (repo / "VERSION").read_text().strip()
 def unpack(data):
@@ -182,6 +182,13 @@ assert (repo / "root/usr/libexec/openclaw-packages.sh").read_bytes() in header
 assert b"__FILE_LIST__" not in header and b"__PKG_VERSION__" not in header
 (out / "header").write_bytes(header)
 assert payload == (out / f"luci-app-openclaw_{version}-1_all.ipk").read_bytes(), ".run 内嵌文件与发布的 .ipk 不一致"
+installed = re.search(rb'^Installed-Size: (\d+)$', control['control'][0], re.M)
+assert installed and int(installed.group(1)) == len(gzip.decompress(ipk['data.tar.gz'][0])), '包大小须与 OpenWrt 一致'
+bins = set(re.findall(r'\$\(INSTALL_BIN\)\s+\S+\s+\$\(1\)/(\S+)', (repo / 'Makefile').read_text()))
+assert 'usr/bin/openclaw-env' in bins and bins.issubset(data.keys())
+for name, (_, mode) in data.items():
+    want = 0o755 if name in bins else 0o600 if name == 'etc/config/openclaw' else 0o644
+    assert mode == want, (name, oct(mode), oct(want))
 assert data["etc/config/openclaw"][1] == 0o600
 assert data["usr/share/openclaw/VERSION"][0].decode().strip() == version
 for base, dest in [("root", ""), ("luasrc", "usr/lib/lua/luci/")]:

@@ -102,6 +102,8 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_DATA) ./root/usr/share/openclaw/openclaw-compat.json $(1)/usr/share/openclaw/openclaw-compat.json
 	$(INSTALL_DIR) $(1)/usr/share/openclaw/ui
 	$(CP) ./root/usr/share/openclaw/ui/* $(1)/usr/share/openclaw/ui/
+	find $(1)/usr/share/openclaw/ui -type f -exec chmod 0644 {} +
+	find $(1)/usr/share/openclaw/ui -type d -exec chmod 0755 {} +
 endef
 
 define Package/$(PKG_NAME)/postinst
