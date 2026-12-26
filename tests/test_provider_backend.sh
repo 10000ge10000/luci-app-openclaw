@@ -220,7 +220,7 @@ log_assert "!calls.some((c) => c.argv[0] === 'plugins' && c.argv[1] === 'install
 log_reset
 run "$KEY" apply-key "$PLUGIN_REF" --install-plugin --keep-default
 [ "$RC" -eq 0 ] || { cat "$OUT" >&2; fail "apply-key with confirmed plugin install should succeed"; }
-log_assert "calls.some((c) => c.argv.join(' ') === 'plugins install @openclaw/zai-provider --accept-capabilities')" \
+log_assert "calls.some((c) => c.argv.join(' ') === 'plugins install --force --pin npm:@openclaw/zai-provider@2026.9.36 --accept-capabilities')" \
 	"confirmed install must install exactly the catalog package"
 no_key_in_argv "plugin flow"
 # 插件已装 (按 id 匹配，name 为显示名) 时不再重复安装

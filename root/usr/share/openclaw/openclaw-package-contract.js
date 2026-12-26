@@ -490,6 +490,21 @@ function channelSummary(data) {
   return { defaultChannel: d.defaultChannel, node: d.node.recommended, channels };
 }
 
+// plugins inspect 的展示文字在新版中区分 CLI 与 Gateway。只检查结构化字段，
+// 插件已启用、已有安装记录均不足以证明微信渠道可以加载。
+function wechatInspection(report) {
+  if (!isPlainObject(report)) return 'invalid';
+  const plugin = isPlainObject(report.plugin) ? report.plugin : report;
+  const id = 'openclaw-weixin';
+  if (plugin.id !== id) return 'invalid';
+  if (report.install?.source !== 'npm') return 'unregistered';
+  if (plugin.enabled === false || plugin.status !== 'loaded') return 'registered';
+  const hasChannel = (Array.isArray(plugin.channelIds) && plugin.channelIds.includes(id)) ||
+    (Array.isArray(report.capabilities) && report.capabilities.some(
+      c => c?.kind === 'channel' && Array.isArray(c.ids) && c.ids.includes(id)));
+  return hasChannel ? 'loaded' : 'registered';
+}
+
 /**
  * 升级到 coreVersion 时已安装的微信插件要怎么处理:
  *   ok      已满足该核心的最低要求
@@ -659,6 +674,17 @@ if (require.main === module) {
     }
   }
 
+  if (command === 'wechat-inspect') {
+    try {
+      const state = wechatInspection(JSON.parse(fs.readFileSync(args[1], 'utf8')));
+      console.log(state);
+      process.exit(state === 'invalid' ? 1 : 0);
+    } catch {
+      console.error('无法读取微信插件检查结果');
+      process.exit(1);
+    }
+  }
+
   if (command === 'wechat-plan') {
     try {
       const plan = wechatPlan(args[1], args[2]);
@@ -686,6 +712,7 @@ module.exports = {
   DEFAULT_NODE_ENGINES,
   CHANNEL_NAMES,
   wechatPlan,
+  wechatInspection,
   loadCompat,
   parseStrictSemver,
   compareSemver,

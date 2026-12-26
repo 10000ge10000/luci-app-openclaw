@@ -106,7 +106,7 @@ grep -q "archived-extensions" root/etc/init.d/openclaw || fail "legacy weixin ex
 grep -q "find_wechat_plugin_dir" luasrc/controller/openclaw.lua || fail "wechat npm plugin detection missing"
 grep -q "wechat_openclaw_plugin_install_cmd" luasrc/controller/openclaw.lua || fail "wechat install must use OpenClaw plugin installer"
 grep -q "delete d.plugins.installs\\['openclaw-weixin'\\]" luasrc/controller/openclaw.lua || fail "wechat config must remove deprecated authored install records"
-grep -q "plugins install --force --pin @tencent-weixin/openclaw-weixin@2.4.10" luasrc/controller/openclaw.lua || fail "wechat install must write the official plugin index"
+grep -q "plugins install --force --pin npm:@tencent-weixin/openclaw-weixin@2.4.10" luasrc/controller/openclaw.lua || fail "wechat install must write the official plugin index"
 grep -q "channels\\['openclaw-weixin'\\].enabled = true" luasrc/controller/openclaw.lua || fail "wechat channel enable registration missing"
 grep -q "OpenClaw 插件索引注册完成" luasrc/controller/openclaw.lua || fail "wechat install log must confirm index registration"
 grep -q "plugins enable openclaw-weixin" luasrc/controller/openclaw.lua || fail "wechat lifecycle must persist the official plugin enable entry"

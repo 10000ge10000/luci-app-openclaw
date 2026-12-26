@@ -797,7 +797,7 @@ do_wechat_install() {
 		log_error "未找到 OpenClaw CLI，无法安装微信插件"
 		return 1
 	fi
-	oc_run_as_user "OPENCLAW_SUPERVISOR_MODE=external OPENCLAW_SERVICE_REPAIR_POLICY=external \"$cli_bin\" plugins install --force --pin '@tencent-weixin/openclaw-weixin@${version}'" "$state_dir"
+	oc_run_as_user "OPENCLAW_SUPERVISOR_MODE=external OPENCLAW_SERVICE_REPAIR_POLICY=external \"$cli_bin\" plugins install --force --pin 'npm:@tencent-weixin/openclaw-weixin@${version}'" "$state_dir"
 }
 
 # ── 6. Gateway 验证 (gateway-verify) ──

@@ -389,7 +389,7 @@ fi
 		[ -f "$CONFIG_FILE" ] || return 0
 		local npm_projects_dir="${OC_DATA}/.openclaw/npm/projects"
 		[ -d "$npm_projects_dir" ] || return 0
-		local wechat_plugin_json heal_out index_ok inspect_ok config_ok inspect_file
+		local wechat_plugin_json heal_out index_ok inspect_ok config_ok inspect_file inspect_state
 		wechat_plugin_json=$(find "$npm_projects_dir" -path "*/node_modules/@tencent-weixin/openclaw-weixin/openclaw.plugin.json" -type f 2>/dev/null | head -n 1)
 		[ -n "$wechat_plugin_json" ] || return 0
 		inspect_file="/tmp/openclaw-wechat-self-heal.inspect"
@@ -398,9 +398,18 @@ fi
 		index_ok=0
 		inspect_ok=0
 		config_ok=0
-		if run_openclaw_cli_as_user "$oc_entry" plugins inspect openclaw-weixin >"$inspect_file" 2>&1; then
-			grep -q '^Install:$' "$inspect_file" && grep -q '^Source: npm$' "$inspect_file" && index_ok=1
-			grep -q '^Status: loaded$' "$inspect_file" && grep -q '^channel: openclaw-weixin$' "$inspect_file" && inspect_ok=1
+		if run_openclaw_cli_as_user "$oc_entry" plugins inspect openclaw-weixin --json >"$inspect_file" 2>>/tmp/openclaw-wechat-self-heal.log; then
+			inspect_state=$("$NODE_BIN" /usr/share/openclaw/openclaw-package-contract.js wechat-inspect "$inspect_file")
+			case "$inspect_state" in
+				loaded) index_ok=1; inspect_ok=1 ;;
+				registered) index_ok=1 ;;
+				unregistered) ;;
+				*)
+					logger -t openclaw "微信插件检查结果无法识别，跳过自动重装"
+					rm -f "$inspect_file"
+					return 0
+					;;
+			esac
 		fi
 		OC_CONFIG="$CONFIG_FILE" "$NODE_BIN" -e "
 try {
@@ -421,7 +430,7 @@ try {
 		if [ "$index_ok" != "1" ]; then
 			logger -t openclaw "检测到旧微信直装目录，正在迁移到 SQLite 插件索引"
 			mkdir -p "${OC_DATA}/.npm" "${OC_DATA}/.tmp" 2>/dev/null || true
-			if run_openclaw_cli_as_user "$oc_entry" plugins install --force --pin '@tencent-weixin/openclaw-weixin@2.4.10' \
+			if run_openclaw_cli_as_user "$oc_entry" plugins install --force --pin 'npm:@tencent-weixin/openclaw-weixin@2.4.10' \
 				>>/tmp/openclaw-wechat-self-heal.log 2>&1; then
 				logger -t openclaw "微信插件已迁移到 SQLite installed_plugin_index"
 			else
@@ -474,8 +483,8 @@ if(changed){
 			rm -f "$inspect_file"
 			return 0
 		fi
-		if run_openclaw_cli_as_user "$oc_entry" plugins inspect openclaw-weixin >"$inspect_file" 2>&1 && \
-			grep -q '^Status: loaded$' "$inspect_file" && grep -q '^channel: openclaw-weixin$' "$inspect_file"; then
+		if run_openclaw_cli_as_user "$oc_entry" plugins inspect openclaw-weixin --runtime --json >"$inspect_file" 2>>/tmp/openclaw-wechat-self-heal.log && \
+			[ "$("$NODE_BIN" /usr/share/openclaw/openclaw-package-contract.js wechat-inspect "$inspect_file")" = loaded ]; then
 			cat "$inspect_file" >> /tmp/openclaw-wechat-self-heal.log
 			logger -t openclaw "微信插件 SQLite 注册表已刷新并通过加载验证"
 		else

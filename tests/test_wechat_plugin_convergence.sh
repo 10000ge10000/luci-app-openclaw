@@ -61,6 +61,27 @@ for f in "$REPO_ROOT/luasrc/controller/openclaw.lua" "$REPO_ROOT/root/etc/init.d
 	fi
 done
 
+# --runtime --json 中 status、channelIds 在 plugin 对象内。仅 enabled 为真不是加载成功。
+node - "$CONTRACT" <<'EOF' || fail "微信运行时检查误判"
+const assert = require('node:assert/strict');
+const { wechatInspection } = require(process.argv[2]);
+const id = 'openclaw-weixin';
+const plugin = { id, enabled: true, status: 'loaded', channelIds: [id] };
+const valid = { plugin, install: { source: 'npm' }, gatewayRuntime: null };
+assert.equal(wechatInspection(valid), 'loaded');
+assert.equal(wechatInspection({plugin}), 'unregistered');
+assert.equal(wechatInspection({ ...valid, plugin: { ...plugin, status: 'error' } }), 'registered');
+assert.equal(wechatInspection({ ...valid, plugin: { ...plugin, enabled: false } }), 'registered');
+assert.equal(wechatInspection({ ...valid, plugin: { ...plugin, channelIds: ['other'] } }), 'registered');
+assert.equal(wechatInspection({ ...valid, plugin: { ...plugin, id: 'other' } }), 'invalid');
+assert.equal(wechatInspection({ enabled: true }), 'invalid');
+assert.equal(wechatInspection(null), 'invalid');
+EOF
+for f in "$REPO_ROOT/luasrc/controller/openclaw.lua" "$REPO_ROOT/root/etc/init.d/openclaw"; do
+	grep -Fq 'npm:@tencent-weixin/openclaw-weixin@' "$f" || fail "未显式指定 npm 来源"
+	grep -Fq 'wechat-inspect ' "$f" || fail "未使用共用的 JSON 状态校验"
+done
+
 # ── wechat-plan 判定表 ──
 check_plan() {
 	got=$(node "$CONTRACT" wechat-plan "$1" ${2:+"$2"} | cut -d' ' -f1)
@@ -127,7 +148,7 @@ run_helper "$STATE" "1.2.3;touch $WORK/pwned"
 [ "$RC" -eq 2 ] && [ ! -e "$CLI_LOG" ] && [ ! -e "$WORK/pwned" ] || fail "invalid version must be rejected before any shell evaluation"
 run_helper "$STATE" "$PIN"
 [ "$RC" -eq 0 ] || { cat "$WORK/helper.out" >&2; fail "wechat-install should succeed"; }
-grep -Fxq "plugins install --force --pin @tencent-weixin/openclaw-weixin@${PIN}" "$CLI_LOG" || fail "wechat-install must use the official installer with a pinned version"
+grep -Fxq "plugins install --force --pin npm:@tencent-weixin/openclaw-weixin@${PIN}" "$CLI_LOG" || fail "wechat-install must use the official installer with a pinned version"
 grep -Fxq "external" "$CLI_LOG" || fail "wechat-install must not let the CLI touch the service supervisor"
 CLI_RC=7
 export CLI_RC

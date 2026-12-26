@@ -350,7 +350,12 @@ function pluginStatus(pkg) {
 /** 显式安装官方 provider 插件 (调用方负责先征得用户同意) */
 function installPlugin(pkg) {
   if (!/^@openclaw\/[a-z0-9-]+-provider$/.test(pkg)) return { ok: false, reason: `拒绝安装非官方 provider 插件: ${pkg}` };
-  const res = runOpenClaw(['plugins', 'install', pkg, '--accept-capabilities'], { timeout: T_PLUGIN });
+  // 新版把没有前缀的包名交给 ClawHub。官方 npm 包与核心同步发布，
+  // 直接取 latest 可能拉到要求更高版本核心的插件。
+  const version = installedOpenClawVersion();
+  if (!/^\d+\.\d+\.\d+$/.test(version || '')) return { ok: false, reason: '无法确定核心对应的官方插件版本，请核对已安装的 OpenClaw 版本' };
+  const spec = `npm:${pkg}@${version}`;
+  const res = runOpenClaw(['plugins', 'install', '--force', '--pin', spec, '--accept-capabilities'], { timeout: T_PLUGIN });
   if (res.status !== 0) return { ok: false, reason: failureReason(res) };
   return { ok: true };
 }
@@ -395,6 +400,7 @@ function applyApiKey(ref, key, opts = {}) {
   if (!k) return { ok: false, reason: 'API Key 为空或包含非法字符' };
   if (f.provider.plugin) {
     const ps = pluginStatus(f.provider.plugin);
+    if (ps.error) return { ok: false, reason: `无法确认插件状态: ${ps.error}` };
     if (!ps.installed && !opts.pluginConfirmed) {
       return { ok: false, reason: `需要先安装官方插件 ${f.provider.plugin}`, needPlugin: f.provider.plugin };
     }

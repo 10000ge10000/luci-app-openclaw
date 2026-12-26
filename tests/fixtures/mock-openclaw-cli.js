@@ -236,7 +236,8 @@ if (a0 === 'plugins' && a1 === 'list') {
 }
 
 if (a0 === 'plugins' && a1 === 'install') {
-  const pkg = argv[2];
+  const spec = argv.find((s) => s.startsWith('npm:@openclaw/')) || '';
+  const pkg = spec.slice(4).replace(/@[0-9.]+$/, '');
   const list = readJson(PLUGINS, []);
   list.push({ id: pkg.replace(/^@openclaw\//, '').replace(/-provider$/, ''), name: 'Display Name', enabled: true, version: '2026.9.36' });
   writeJson(PLUGINS, list);
