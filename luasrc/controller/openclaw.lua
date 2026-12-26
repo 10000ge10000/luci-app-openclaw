@@ -1185,6 +1185,25 @@ function action_backup()
 		end
 	end
 
+	-- sys.exec 只返回输出。tar 遇到截断包时可能已经列出了全部成员，仍须核对退出码。
+	local function checked_output(command)
+		local raw = sys.exec("( " .. command .. " ); printf '\\n__OC_RC=%d' $?") or ""
+		local output, code = raw:match("^(.*)\n__OC_RC=(%d+)%s*$")
+		return output or "", tonumber(code) or 1
+	end
+
+	local function archive_listing(path, strict)
+		local names_text, rc = checked_output("tar -tzf " .. shellquote(path) .. " 2>/dev/null")
+		if rc ~= 0 then return nil, "压缩包不完整或已损坏" end
+		local verbose_text
+		if strict then
+			verbose_text, rc = checked_output("tar -tvzf " .. shellquote(path) .. " 2>/dev/null")
+			if rc ~= 0 then return nil, "无法完整读取归档条目" end
+		end
+		local info, err = oc_backup.validate_listing(names_text, verbose_text, strict)
+		return info, err, names_text
+	end
+
 	local function run_backup_cli(subcmd)
 		local state_db_dir = oc_data_dir .. "/state"
 		local prep = string.format(
@@ -1219,7 +1238,7 @@ function action_backup()
 			"if [ \"$(id -u 2>/dev/null || echo 1)\" = \"0\" ] && id openclaw >/dev/null 2>&1; then " ..
 			"_oc_as_openclaw " .. shellquote(inner) .. " 2>&1; " ..
 			"else sh -c " .. shellquote(inner) .. " 2>&1; fi"
-		return sys.exec(full_cmd) or ""
+		return checked_output(full_cmd)
 	end
 
 	local function list_backup_names()
@@ -1300,6 +1319,19 @@ function action_backup()
 		return "/tmp/openclaw-backup-upload-" .. id .. ".part"
 	end
 
+	local function upload_size(part)
+		local f = part and io.open(part .. ".size", "r")
+		if not f then return nil end
+		local size = tonumber(f:read(16) or "")
+		f:close()
+		return size
+	end
+
+	local function discard_upload(part)
+		os.remove(part)
+		os.remove(part .. ".size")
+	end
+
 	if action == "create" then
 		local only_config = http.formvalue("only_config") or "1"
 		local subcmd
@@ -1308,13 +1340,13 @@ function action_backup()
 		else
 			subcmd = "backup create --no-include-workspace"
 		end
-		local output = run_backup_cli(subcmd)
+		local output, rc = run_backup_cli(subcmd)
 		-- 完整备份可能输出到 HOME，移动到 backup_dir
 		sys.exec("mv " .. shellquote(data_dir) .. "/*-openclaw-backup.tar.gz " .. shellquote(backup_dir) .. "/ 2>/dev/null")
 		-- 以归档实际落盘为准判断成败，CLI 崩溃时不能返回 ok
 		local reported = output:match("([%S]+%-openclaw%-backup%.tar%.gz)")
 		local created = reported and oc_backup.valid_name(reported:match("([^/]+)$") or "")
-		if not created or not nixio.fs.stat(backup_dir .. "/" .. created, "type") then
+		if rc ~= 0 or not created or not nixio.fs.stat(backup_dir .. "/" .. created, "type") then
 			local tail = output:gsub("\27%[[%d;]*m", ""):sub(-600)
 			reply({ status = "error", action = "create", message = "备份创建失败: " .. (tail ~= "" and tail or "未生成备份文件"), output = output })
 			return
@@ -1333,9 +1365,10 @@ function action_backup()
 			return
 		end
 		local latest = backup_dir .. "/" .. names[1].name
-		local output = run_backup_cli("backup verify " .. shellquote(latest))
+		local output, rc = run_backup_cli("backup verify " .. shellquote(latest))
 		reply({
-			status = "ok",
+			status = rc == 0 and "ok" or "error",
+			message = rc ~= 0 and "备份校验未通过" or nil,
 			action = "verify",
 			output = output,
 			backup_path = latest
@@ -1363,69 +1396,73 @@ function action_backup()
 			restore_name = names[1].name
 			restore_path = backup_dir .. "/" .. restore_name
 		end
-		local config_path = oc_data_dir .. "/openclaw.json"
-
-		-- 1) 校验归档结构: 上传的备份严格校验 (仅普通文件、仅状态目录子树)
 		local strict = oc_backup.is_uploaded(restore_name)
-		local names_text = sys.exec("tar -tzf " .. shellquote(restore_path) .. " 2>/dev/null")
-		local verbose_text = strict and sys.exec("tar -tvzf " .. shellquote(restore_path) .. " 2>/dev/null") or nil
-		local info, verr = oc_backup.validate_listing(names_text, verbose_text, strict)
+		local info, verr, names_text = archive_listing(restore_path, strict)
 		if not info then
 			reply({ status = "error", message = "备份校验失败: " .. tostring(verr) })
 			return
 		end
-
-		-- 2) 验证备份中的 openclaw.json 是否为合法 JSON 对象
-		local json_content = sys.exec("tar -xzf " .. shellquote(restore_path) .. " -O " .. shellquote(info.member .. "/openclaw.json") .. " 2>/dev/null")
-		local jsonc = require "luci.jsonc"
-		local parsed = json_content and json_content ~= "" and jsonc.parse(json_content) or nil
-		if type(parsed) ~= "table" then
-			reply({ status = "error", message = "备份文件中的配置无效，恢复已取消" })
-			return
-		end
-
-		-- 3) 备份当前配置
-		sys.exec("cp -f " .. shellquote(config_path) .. " " .. shellquote(config_path .. ".pre-restore") .. " 2>/dev/null")
-
-		-- 4) 停止服务
-		sys.exec("/etc/init.d/openclaw stop >/dev/null 2>&1")
-		-- 等待端口释放
-		sys.exec("sleep 2")
-
-		-- 5) 删掉将被替换的 SQLite 库残留的 -wal/-shm/-journal，否则旧日志会回放到恢复出的库上
-		for _, rel in ipairs(oc_backup.sqlite_members(names_text, info)) do
-			local target = oc_data_dir .. "/" .. rel
-			for _, suffix in ipairs({ "-wal", "-shm", "-journal" }) do
-				os.remove(target .. suffix)
+		if oc_entry ~= "" then
+			local _, rc = run_backup_cli("backup verify " .. shellquote(restore_path))
+			if rc ~= 0 then
+				reply({ status = "error", message = "OpenClaw 备份校验未通过，服务和原数据未改动。" })
+				return
 			end
 		end
-
-		-- 6) 只解压备份中的状态目录子树，写入当前状态目录
-		--    (兼容从其它安装路径迁移，且归档中的其它路径不会被写到磁盘)
-		sys.exec("mkdir -p " .. shellquote(oc_data_dir))
-		local extract_out = sys.exec(string.format(
-			"tar -xzf %s --strip-components=%d -C %s %s 2>&1; echo \"__EXIT:$?__\"",
-			shellquote(restore_path), info.strip, shellquote(oc_data_dir), shellquote(info.member)
-		)) or ""
-		local extract_rc = tonumber(extract_out:match("__EXIT:(%d+)__") or "1")
-		extract_out = extract_out:gsub("%s*__EXIT:%d+__%s*$", "")
-
-		-- 7) 修复权限
-		fix_openclaw_state_permissions(install_path .. "/data")
-
-		-- 8) 重启服务
-		sys.exec("/etc/init.d/openclaw start >/dev/null 2>&1 &")
-
-		if extract_rc ~= 0 then
-			reply({ status = "error", action = "restore", message = "解压备份失败，原配置已保存为 openclaw.json.pre-restore: " .. extract_out:sub(-400) })
+		if sys.call("mkdir -p " .. shellquote(oc_data_dir)) ~= 0 or not oc_backup.activation_allowed(oc_data_dir) then
+			reply({ status = "error", message = "状态目录不可用、经过符号链接或含有挂载点，已取消恢复。" })
 			return
 		end
+		local stage, rc = checked_output("mktemp -d " .. shellquote(data_dir .. "/.restore.XXXXXX"))
+		stage = stage:gsub("%s+$", "")
+		if rc ~= 0 or stage:sub(1, #data_dir + 10) ~= data_dir .. "/.restore." or not stage:match("/%.restore%.%w+$") then
+			reply({ status = "error", message = "无法创建恢复临时目录，请检查可用空间。" })
+			return
+		end
+		local function cleanup()
+			sys.call("rm -rf " .. shellquote(stage))
+		end
+		local unpacked = stage .. "/unpacked"
+		local extract_cmd = string.format(
+			"tar -xzf %s --no-same-owner --strip-components=%d -C %s -- %s 2>/dev/null",
+			shellquote(restore_path), info.strip, shellquote(unpacked), shellquote(info.member))
+		if not nixio.fs.mkdir(unpacked, "700") or sys.call(extract_cmd) ~= 0 then
+			cleanup()
+			reply({ status = "error", message = "无法完整解压备份，原数据未改动。请检查归档和可用空间。" })
+			return
+		end
+		local staged_config = unpacked .. "/openclaw.json"
+		local f = nixio.fs.lstat(staged_config, "type") == "reg" and io.open(staged_config, "r")
+		local valid = f and (f:read("*a") or ""):match("^%s*{") and read_core_config(staged_config)
+		if f then f:close() end
+		if not valid then
+			cleanup()
+			reply({ status = "error", message = "备份中的 openclaw.json 不是有效配置对象，原数据未改动。" })
+			return
+		end
+		-- 所有检查通过后才停止写进程。失败也恢复原先的服务状态。
+		local was_running = sys.call("/etc/init.d/openclaw running >/dev/null 2>&1") == 0
+		if sys.call("/etc/init.d/openclaw stop >/dev/null 2>&1") ~= 0 then
+			cleanup()
+			reply({ status = "error", message = "无法停止服务，已取消恢复。" })
+			return
+		end
+		local ran, ok, err, keep = pcall(oc_backup.activate, stage, oc_data_dir,
+			oc_backup.sqlite_members(names_text, info), shellquote)
+		if not ran then
+			ok, err = nil, "恢复过程中出现异常"
+			keep = nixio.fs.stat(stage .. "/previous", "type") ~= nil
+			if keep then err = err .. "，请保留 " .. stage end
+		end
+		if not keep then
+			cleanup()
+			if ok then fix_openclaw_state_permissions(data_dir) end
+			if was_running then sys.exec("/etc/init.d/openclaw start </dev/null >/dev/null 2>&1 &") end
+		end
 		reply({
-			status = "ok",
-			action = "restore",
-			message = "已从备份恢复配置和数据，服务正在重启。原配置已保存为 openclaw.json.pre-restore",
-			backup_path = restore_path,
-			extract_output = extract_out
+			status = ok and "ok" or "error", action = "restore",
+			message = ok and ("已从备份恢复。" .. (was_running and "正在启动服务。" or "服务保持停止。")) or err,
+			backup_path = restore_path
 		})
 	elseif action == "list" then
 		-- 返回结构化的备份文件列表(含类型/大小/时间)，文件名不合规的条目不展示
@@ -1446,7 +1483,10 @@ function action_backup()
 			reply({ status = "error", message = del_name })
 			return
 		end
-		os.remove(del_path)
+		if not os.remove(del_path) then
+			reply({ status = "error", message = "备份删除失败，请检查文件和目录权限。" })
+			return
+		end
 		reply({
 			status = "ok",
 			action = "delete",
@@ -1496,18 +1536,18 @@ function action_backup()
 			reply({ status = "error", message = string.format("备份文件过大 (上限 %d MB)", oc_backup.MAX_UPLOAD_BYTES / 1048576) })
 			return
 		end
-		-- 清理 1 小时前遗留的未完成上传
-		sys.exec("find /tmp -maxdepth 1 -name 'openclaw-backup-upload-*.part' -mmin +60 -exec rm -f {} \\; 2>/dev/null")
-		local id = sys.exec("head -c 8 /dev/urandom 2>/dev/null | hexdump -v -e '/1 \"%02x\"' 2>/dev/null"):gsub("%s+", "")
+		sys.exec("find /tmp -maxdepth 1 -name 'openclaw-backup-upload-*.part*' -mmin +60 -exec rm -f {} \\; 2>/dev/null")
+		local id = sys.exec("openssl rand -hex 8 2>/dev/null"):gsub("%s+", "")
 		if not oc_backup.valid_upload_id(id) then
-			id = string.format("%08x%08x", os.time() % 4294967296, math.random(0, 4294967295))
-		end
-		local f = io.open(upload_part_path(id), "wb")
-		if not f then
-			reply({ status = "error", message = "无法在 /tmp 创建临时文件" })
+			reply({ status = "error", message = "无法生成上传会话标识，请检查 openssl-util。" })
 			return
 		end
-		f:close()
+		local part = upload_part_path(id)
+		if sys.call("umask 077; set -C; : > " .. shellquote(part) .. " && echo " .. tostring(size) ..
+			" > " .. shellquote(part .. ".size")) ~= 0 then
+			reply({ status = "error", message = "无法在 /tmp 创建上传临时文件" })
+			return
+		end
 		reply({ status = "ok", upload_id = id, chunk_b64 = 65536 })
 	elseif action == "upload_chunk" then
 		local id = oc_backup.valid_upload_id(http.formvalue("upload_id"))
@@ -1515,7 +1555,8 @@ function action_backup()
 		local data = http.formvalue("data") or ""
 		local part = id and upload_part_path(id)
 		local st = part and nixio.fs.stat(part)
-		if not st then
+		local expected_size = upload_size(part)
+		if not st or not expected_size then
 			reply({ status = "error", message = "上传会话不存在或已过期，请重新上传" })
 			return
 		end
@@ -1528,12 +1569,12 @@ function action_backup()
 			return
 		end
 		local bytes = oc_backup.b64decode(data)
-		if not bytes then
+		if not bytes or #bytes == 0 then
 			reply({ status = "error", message = "上传数据编码无效" })
 			return
 		end
-		if st.size + #bytes > oc_backup.MAX_UPLOAD_BYTES then
-			os.remove(part)
+		if st.size + #bytes > oc_backup.MAX_UPLOAD_BYTES or st.size + #bytes > expected_size then
+			discard_upload(part)
 			reply({ status = "error", message = "备份文件过大，已取消上传" })
 			return
 		end
@@ -1542,8 +1583,13 @@ function action_backup()
 			reply({ status = "error", message = "写入临时文件失败" })
 			return
 		end
-		f:write(bytes)
-		f:close()
+		local written = f:write(bytes)
+		local closed = f:close()
+		if not written or not closed or nixio.fs.stat(part, "size") ~= st.size + #bytes then
+			discard_upload(part)
+			reply({ status = "error", message = "分块写入失败，请检查 /tmp 可用空间。" })
+			return
+		end
 		reply({ status = "ok", received = st.size + #bytes })
 	elseif action == "upload_finish" then
 		local id = oc_backup.valid_upload_id(http.formvalue("upload_id"))
@@ -1552,21 +1598,28 @@ function action_backup()
 			reply({ status = "error", message = "上传会话不存在或已过期，请重新上传" })
 			return
 		end
-		local names_text = sys.exec("tar -tzf " .. shellquote(part) .. " 2>/dev/null")
-		local verbose_text = sys.exec("tar -tvzf " .. shellquote(part) .. " 2>/dev/null")
-		local info, verr = oc_backup.validate_listing(names_text, verbose_text, true)
+		if nixio.fs.stat(part, "size") ~= upload_size(part) then
+			discard_upload(part)
+			reply({ status = "error", message = "上传文件大小与声明不符，请重新上传。" })
+			return
+		end
+		local info, verr = archive_listing(part, true)
 		if not info then
-			os.remove(part)
+			discard_upload(part)
 			reply({ status = "error", message = "不是有效的 OpenClaw 备份: " .. tostring(verr) })
 			return
 		end
-		sys.exec("mkdir -p " .. shellquote(backup_dir))
-		local name = oc_backup.upload_name()
+		local name = oc_backup.upload_name(nil, id)
 		local dest = backup_dir .. "/" .. name
-		local mv_out = sys.exec("mv -f " .. shellquote(part) .. " " .. shellquote(dest) .. " 2>&1 && chmod 600 " .. shellquote(dest) .. " && echo __OK__")
-		if not mv_out:find("__OK__", 1, true) then
-			os.remove(part)
-			reply({ status = "error", message = "保存上传的备份失败: " .. mv_out })
+		-- /tmp 和数据盘可能跨文件系统，先写同目录临时文件，再原子发布。
+		local temp_dest = dest .. ".part"
+		local ok = sys.call("umask 077; mkdir -p " .. shellquote(backup_dir) .. " && cp " ..
+			shellquote(part) .. " " .. shellquote(temp_dest)) == 0 and
+			nixio.fs.stat(temp_dest, "size") == upload_size(part) and os.rename(temp_dest, dest)
+		discard_upload(part)
+		if not ok then
+			os.remove(temp_dest)
+			reply({ status = "error", message = "保存上传的备份失败，请检查数据盘空间和权限。" })
 			return
 		end
 		reply({ status = "ok", action = "upload", filename = name, message = "备份已上传: " .. name })

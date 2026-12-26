@@ -32,7 +32,7 @@ if printf '%s\n' "$body" | grep -Fq "payload_prefix"; then
 	fail "legacy whole-payload extraction must be removed"
 fi
 printf '%s\n' "$body" | grep -Fq 'oc_backup.is_uploaded(restore_name)' || fail "uploaded backups must use strict validation on restore"
-printf '%s\n' "$body" | grep -Fq 'validate_listing(names_text, verbose_text, true)' || fail "upload_finish must validate strictly"
+printf '%s\n' "$body" | grep -Fq 'archive_listing(part, true)' || fail "upload_finish must validate strictly"
 printf '%s\n' "$body" | grep -Fq 'NODE_ICU_DATA=' || fail "backup CLI calls must set NODE_ICU_DATA (musl small-icu Node crashes without it)"
 printf '%s\n' "$body" | grep -Fq '备份创建失败' || fail "backup create must report failure when no archive is produced"
 if printf '%s\n' "$body" | grep -Fq -e '-- fallback 到最新'; then
@@ -63,12 +63,10 @@ if [ -z "$chunk_b64" ] || [ "$chunk_b64" -gt 65536 ]; then
 	fail "upload chunk_b64 must stay <= 65536 to fit LuCI HTTP_MAX_CONTENT (100KB)"
 fi
 
-# 完整恢复: 解压前必须删掉被替换库的 -wal/-shm，否则旧日志回放导致 database disk image is malformed
-wal_line=$(printf '%s\n' "$body" | grep -n 'oc_backup.sqlite_members(names_text, info)' | head -n 1 | cut -d: -f1)
-extract_line=$(printf '%s\n' "$body" | grep -n -- '--strip-components=%d' | head -n 1 | cut -d: -f1)
-[ -n "$wal_line" ] && [ -n "$extract_line" ] && [ "$wal_line" -lt "$extract_line" ] \
-	|| fail "restore must drop stale SQLite -wal/-shm before extracting the archive"
-printf '%s\n' "$body" | grep -Fq '"-wal", "-shm", "-journal"' || fail "restore must remove -wal, -shm and -journal"
+# 完整恢复必须在候选副本中清理旧的 SQLite 日志。切换失败时在线日志应保持原样。
+printf '%s\n' "$body" | grep -Fq 'oc_backup.activate' || fail "恢复必须切换已校验的候选数据"
+grep -Fq '"-wal", "-shm", "-journal"' "$REPO_ROOT/luasrc/openclaw/backup.lua" || fail "要清除候选副本中的 SQLite 边车"
+if printf '%s\n' "$body" | grep -Fq 'os.remove(target .. suffix)'; then fail "不得先删除在线数据库的日志"; fi
 
 # 前端入口
 grep -Fq 'function ocDownloadBackup(' "$BASIC" || fail "backup dialog must offer download"

@@ -5,7 +5,7 @@
 --   <root>/payload/posix/<源文件绝对路径去掉开头的 />
 -- 旧版恢复逻辑把整个 payload/posix/ 解压到 /，归档里有什么路径就写什么路径。
 -- 本机创建的备份尚可接受，一旦允许上传，伪造归档即可覆盖任意系统文件。
--- 这里只做纯字符串校验 (不执行命令)，由控制器负责调用 tar。
+-- 控制器负责调用 tar。本模块校验清单，并在校验通过后切换同分区的候选目录。
 local M = {}
 
 M.MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -33,9 +33,9 @@ function M.display_time(name)
 	return d .. " " .. h .. ":" .. mi .. ":" .. s
 end
 
--- 上传文件的落盘名: <UTC 时间>-uploaded-openclaw-backup.tar.gz
-function M.upload_name(now)
-	return os.date("!%Y-%m-%dT%H-%M-%S", now or os.time()) .. ".000Z" .. M.UPLOAD_MARKER .. "-openclaw-backup.tar.gz"
+-- 上传文件名含会话 ID，避免同一秒上传的两个备份相互覆盖。
+function M.upload_name(now, id)
+	return os.date("!%Y-%m-%dT%H-%M-%S", now or os.time()) .. ".000Z" .. (id and ("-" .. id) or "") .. M.UPLOAD_MARKER .. "-openclaw-backup.tar.gz"
 end
 
 function M.valid_upload_id(id)
@@ -136,7 +136,7 @@ function M.validate_listing(names_text, verbose_text, strict)
 end
 
 -- 归档里要恢复的 SQLite 主库，返回相对状态目录的路径。
--- 归档只带主库文件；目标目录残留的 -wal/-shm 属于被替换的旧库，必须在解压前删掉，
+-- 归档一般只带主库文件。切换前要在候选副本里清除旧库残留的 -wal/-shm，
 -- 否则 SQLite 打开时把旧日志回放到恢复出的库上，报 database disk image is malformed。
 function M.sqlite_members(names_text, info)
 	local out = {}
@@ -154,6 +154,108 @@ function M.sqlite_members(names_text, info)
 		end
 	end
 	return out
+end
+
+-- 在同一分区准备新状态。归档中没有的 workspace、npm 和其它文件必须保留。
+-- 旧文件可以用硬链接复用，但只能用 rename 替换候选中的目录项，不能原地写入。
+local function merge_tree(fs, source, target, rel, databases)
+	local entries = fs.dir(source)
+	if not entries then return nil end
+	for name in entries do
+		if name ~= "." and name ~= ".." then
+			local src, dst = source .. "/" .. name, target .. "/" .. name
+			local key = rel .. name
+			if fs.lstat(src, "type") == "dir" then
+				local kind = fs.lstat(dst, "type")
+				if kind and kind ~= "dir" then return nil end
+				if not kind and not fs.mkdir(dst, "700") then return nil end
+				if not merge_tree(fs, src, dst, key .. "/", databases) then return nil end
+			elseif key ~= "openclaw.json.pre-restore" then
+				if databases[key] then
+					-- 只丢弃候选副本的过期日志。任何失败都不会改动正在使用的数据库。
+					for _, suffix in ipairs(databases[key]) do
+						if fs.lstat(dst .. suffix) and not os.remove(dst .. suffix) then return nil end
+					end
+				end
+				if not os.rename(src, dst) then return nil end
+			end
+		end
+	end
+	return true
+end
+
+function M.activation_allowed(state_dir)
+	local fs = require "nixio.fs"
+	if fs.lstat(state_dir, "type") ~= "dir" or fs.realpath(state_dir) ~= state_dir then return false end
+	local f = io.open("/proc/mounts", "r")
+	if not f then return false end
+	for line in f:lines() do
+		local path = line:match("^%S+%s+(%S+)")
+		if path and (path == state_dir or starts_with(path, state_dir .. "/")) then
+			f:close()
+			return false
+		end
+	end
+	f:close()
+	return true
+end
+
+-- 调用前已停止写进程。第三个返回值表示旧目录尚未复位，必须保留临时目录。
+function M.activate(stage, state, db_paths, quote)
+	local fs, sys = require "nixio.fs", require "luci.sys"
+	local unpacked = stage .. "/unpacked"
+	local previous = stage .. "/previous"
+	local candidate = stage .. "/next"
+	local config = state .. "/openclaw.json"
+	local has_config = fs.lstat(config, "type")
+	if has_config and has_config ~= "reg" then return nil, "现有配置不是普通文件" end
+	local only_config = true
+	local entries = fs.dir(unpacked)
+	if not entries then return nil, "无法读取解压目录" end
+	for name in entries do
+		if name ~= "." and name ~= ".." and name ~= "openclaw.json" then only_config = false; break end
+	end
+	if not only_config then
+		-- 使用不含用户数据的全新目标名，兼容 BusyBox cp -n 会跳过整个已有目录的行为。
+		if sys.call("cp -al " .. quote(state) .. " " .. quote(candidate) .. " 2>/dev/null") ~= 0 then
+			candidate = stage .. "/copy"
+			if sys.call("cp -a " .. quote(state) .. " " .. quote(candidate) .. " 2>/dev/null") ~= 0 then
+				return nil, "无法保留现有状态，请检查剩余空间"
+			end
+		end
+		local databases = {}
+		for _, name in ipairs(db_paths) do
+			local stale = {}
+			databases[name] = stale
+			-- 归档若自带配套日志，合并结果不应依赖文件系统的遍历顺序。
+			for _, suffix in ipairs({ "-wal", "-shm", "-journal" }) do
+				if fs.lstat(unpacked .. "/" .. name .. suffix, "type") ~= "reg" then
+					stale[#stale + 1] = suffix
+				end
+			end
+		end
+		if not merge_tree(fs, unpacked, candidate, "", databases) then
+			return nil, "合并备份失败，请检查文件类型、权限和剩余空间"
+		end
+	end
+	local destination = only_config and state or candidate
+	if has_config then
+		local copy = stage .. "/old-config"
+		if sys.call("cp -p " .. quote(config) .. " " .. quote(copy)) ~= 0 or
+			not os.rename(copy, destination .. "/openclaw.json.pre-restore") then
+			return nil, "无法保存当前配置，已取消恢复"
+		end
+	end
+	if only_config then
+		if not os.rename(unpacked .. "/openclaw.json", config) then return nil, "无法替换配置文件" end
+		return true
+	end
+	if not os.rename(state, previous) then return nil, "无法移动现有状态目录" end
+	if not os.rename(candidate, state) then
+		if not os.rename(previous, state) then return nil, "无法复位，请保留原目录 " .. previous, true end
+		return nil, "状态切换失败，已恢复原目录"
+	end
+	return true
 end
 
 local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
