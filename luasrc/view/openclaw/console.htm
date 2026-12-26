@@ -8,6 +8,7 @@
 local uci = require "luci.model.uci".cursor()
 local console_utils = require "openclaw.console"
 local port = uci:get("openclaw", "main", "port") or "18789"
+if not port:match("^%d+$") or tonumber(port) < 1 or tonumber(port) > 65535 then port = "18789" end
 local gateway_bind = uci:get("openclaw", "main", "bind") or "lan"
 local raw_console_url = tostring(uci:get("openclaw", "main", "console_url") or ""):gsub("^%s+", ""):gsub("%s+$", "")
 local https_console_url = console_utils.normalize_https_url(raw_console_url) or ""
@@ -207,9 +208,16 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 	var openBtn = document.getElementById('oc-console-open-btn');
 	var launcherEl = null;
 	var gatewayBind = consoleConfigEl ? (consoleConfigEl.getAttribute('data-gateway-bind') || '') : '';
-	var tunnelCommand = 'ssh -N -L 127.0.0.1:18790:127.0.0.1:' + gwPort + ' root@' + window.location.hostname;
+	var tunnelCommand = '';
 	var tunnelCommandEl = document.getElementById('oc-console-tunnel-command');
-	if (tunnelCommandEl) tunnelCommandEl.textContent = tunnelCommand;
+
+	function updateAddress(port) {
+		if (/^\d+$/.test(port) && +port >= 1 && +port <= 65535) gwPort = String(port);
+		var host = window.location.hostname;
+		tunnelCommand = 'ssh -N -L 127.0.0.1:18790:127.0.0.1:' + gwPort + ' root@' + host.replace(/^\[|\]$/g, '');
+		if (tunnelCommandEl) tunnelCommandEl.textContent = tunnelCommand;
+		addrEl.textContent = uciHttpsConsoleUrl || host + ':' + gwPort;
+	}
 
 	function getGatewayBaseUrl() {
 		var host = window.location.hostname;
@@ -235,6 +243,7 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 		if (uciHttpsConsoleUrl && uciHttpsConsoleUrl.indexOf('https://') === 0) return uciHttpsConsoleUrl;
 		// 本地端口可能被其他应用占用，不能把网关凭据带给未核实的隧道。
 		if (useTunnel()) return 'http://127.0.0.1:18790/';
+		if (isLocalPage()) return getGatewayBaseUrl();
 		return appendGatewayToken(getGatewayBaseUrl());
 	}
 
@@ -274,11 +283,7 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 	}
 
 	function checkAndLoad() {
-		if (uciHttpsConsoleUrl && uciHttpsConsoleUrl.indexOf('https://') === 0) {
-			addrEl.textContent = uciHttpsConsoleUrl;
-		} else {
-			addrEl.textContent = window.location.hostname + ':' + gwPort;
-		}
+		updateAddress(gwPort);
 
 		(new XHR()).post(tokenUrl, { token: ocCsrfToken }, function(tx) {
 			try {
@@ -289,6 +294,7 @@ local https_console_url = console_utils.normalize_https_url(raw_console_url) or 
 			(new XHR()).get(statusUrl, null, function(x) {
 				try {
 					var d = JSON.parse(x.responseText);
+					updateAddress(d.port);
 					if (d.gateway_scope) gatewayBind = d.gateway_scope;
 					var externalUrl = getExternalConsoleUrl();
 					if (d.active_model) {
