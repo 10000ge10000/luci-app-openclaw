@@ -801,6 +801,28 @@ install_pnpm() {
 	fi
 }
 
+# /tmp 在 OpenWrt 上通常是 tmpfs。预检只读取 npm 清单和两份获准的
+# lifecycle 脚本，避免 npm 安装前在内存里额外展开整套核心。
+oc_stage_manifest() {
+	local archive="$1" dest="$2" rel
+	mkdir -p "$dest/package/scripts" || return 1
+	set -- package/package.json
+	if [ "${OC_TARGET_VERIFIED:-}" != verified ]; then
+		# 用户明确选择的未验证版本可以不含 lifecycle 脚本。
+		tar -tzf "$archive" > "$dest/entries" 2>/dev/null || return 1
+	fi
+	for rel in package/scripts/preinstall-package-manager-warning.mjs package/scripts/postinstall-bundled-plugins.mjs; do
+		if [ "${OC_TARGET_VERIFIED:-}" = verified ] || grep -Fxq "$rel" "$dest/entries"; then
+			set -- "$@" "$rel"
+		fi
+	done
+	rm -f "$dest/entries"
+	tar -xzf "$archive" --no-same-owner -C "$dest" -- "$@" 2>/dev/null || return 1
+	for rel in "$@"; do
+		[ -f "$dest/$rel" ] && [ ! -L "$dest/$rel" ] || return 1
+	done
+}
+
 validate_openclaw_manifest() {
 	local pkg_target="$1" target_ver="$2"
 	local pkg_json=""
@@ -1001,7 +1023,7 @@ install_openclaw() {
 
 	local unpack_dir="${stage_dir}/unpacked"
 	ensure_mkdir "$unpack_dir"
-	if ! tar xzf "$tarball" -C "$unpack_dir" 2>/dev/null; then
+	if ! oc_stage_manifest "$tarball" "$unpack_dir"; then
 		log_error "解压预检 tarball 失败: $tarball"
 		rm -rf "$stage_dir" 2>/dev/null || true
 		OC_STAGE_DIR=""
@@ -1009,17 +1031,6 @@ install_openclaw() {
 	fi
 
 	local staged_pkg_dir="${unpack_dir}/package"
-	if [ ! -f "${staged_pkg_dir}/package.json" ]; then
-		staged_pkg_dir=$(find "$unpack_dir" -maxdepth 2 -name "package.json" 2>/dev/null | head -1)
-		[ -n "$staged_pkg_dir" ] && staged_pkg_dir=$(dirname "$staged_pkg_dir")
-	fi
-	if [ -z "$staged_pkg_dir" ] || [ ! -f "${staged_pkg_dir}/package.json" ]; then
-		log_error "预检解包产物中未找到 package.json"
-		rm -rf "$stage_dir" 2>/dev/null || true
-		OC_STAGE_DIR=""
-		exit 1
-	fi
-
 	echo "  正在执行解包清单与运行时预检 (零执行静态预检)..."
 	if ! validate_openclaw_manifest "$staged_pkg_dir" "$target_ver"; then
 		log_error "OpenClaw 预检校验失败，终止安装 (未修改现有安装)"
@@ -1495,7 +1506,7 @@ upgrade_openclaw() {
 
 	local unpack_dir="${stage_dir}/unpacked"
 	ensure_mkdir "$unpack_dir"
-	if ! tar xzf "$tarball" -C "$unpack_dir" 2>/dev/null; then
+	if ! oc_stage_manifest "$tarball" "$unpack_dir"; then
 		log_error "解压预检 tarball 失败: $tarball"
 		rm -rf "$stage_dir" 2>/dev/null || true
 		OC_STAGE_DIR=""
@@ -1505,19 +1516,6 @@ upgrade_openclaw() {
 	fi
 
 	local staged_pkg_dir="${unpack_dir}/package"
-	if [ ! -f "${staged_pkg_dir}/package.json" ]; then
-		staged_pkg_dir=$(find "$unpack_dir" -maxdepth 2 -name "package.json" 2>/dev/null | head -1)
-		[ -n "$staged_pkg_dir" ] && staged_pkg_dir=$(dirname "$staged_pkg_dir")
-	fi
-	if [ -z "$staged_pkg_dir" ] || [ ! -f "${staged_pkg_dir}/package.json" ]; then
-		log_error "预检解包产物中未找到 package.json"
-		rm -rf "$stage_dir" 2>/dev/null || true
-		OC_STAGE_DIR=""
-		rep_result="failed"
-		print_upgrade_report
-		exit 1
-	fi
-
 	echo "  正在执行解包清单与运行时预检 (零执行静态预检)..."
 	local manifest_rc=0
 	if ! validate_openclaw_manifest "$staged_pkg_dir" "$target_ver"; then

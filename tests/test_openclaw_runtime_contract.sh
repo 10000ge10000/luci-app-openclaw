@@ -799,6 +799,7 @@ npm_runtime_broken_hint() { :; }
 EOF
 echo "console.log('2026.9.1');" > "$MOCK_INSTALL_PKG_DIR/openclaw.mjs"
 chmod +x "$MOCK_INSTALL_PKG_DIR/openclaw.mjs"
+awk '/^oc_stage_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_INSTALL"
 awk '/^validate_openclaw_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_INSTALL"
 cat "$REPO_ROOT/root/usr/libexec/openclaw-node.sh" >> "$HARNESS_INSTALL"
 awk '/^install_openclaw\(\)/,/^init_openclaw\(\)/' "$ENV_SCRIPT" | sed '$d' >> "$HARNESS_INSTALL"
@@ -1020,6 +1021,7 @@ cleanup_partial_install() { :; }
 npm_selfcheck() { return 0; }
 npm_runtime_broken_hint() { :; }
 EOF
+awk '/^oc_stage_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_PRESERVE"
 awk '/^validate_openclaw_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_PRESERVE"
 awk '/^execute_openclaw_lifecycle\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_PRESERVE"
 cat "$REPO_ROOT/root/usr/libexec/openclaw-node.sh" >> "$HARNESS_PRESERVE"
@@ -1166,6 +1168,7 @@ cleanup_partial_install() { :; }
 npm_selfcheck() { return 0; }
 npm_runtime_broken_hint() { :; }
 EOF
+awk '/^oc_stage_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_UPGRADE_PRESERVE"
 awk '/^validate_openclaw_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_UPGRADE_PRESERVE"
 awk '/^execute_openclaw_lifecycle\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_UPGRADE_PRESERVE"
 cat "$REPO_ROOT/root/usr/libexec/openclaw-node.sh" >> "$HARNESS_UPGRADE_PRESERVE"
@@ -1445,6 +1448,7 @@ cleanup_partial_install() { :; }
 npm_selfcheck() { return 0; }
 npm_runtime_broken_hint() { :; }
 EOF
+awk '/^oc_stage_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_SE_INSTALL"
 awk '/^validate_openclaw_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_SE_INSTALL"
 awk '/^execute_openclaw_lifecycle\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_SE_INSTALL"
 cat "$REPO_ROOT/root/usr/libexec/openclaw-node.sh" >> "$HARNESS_SE_INSTALL"
@@ -1500,6 +1504,7 @@ cleanup_partial_install() { :; }
 npm_selfcheck() { return 0; }
 npm_runtime_broken_hint() { :; }
 EOF
+awk '/^oc_stage_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_SE_UPGRADE"
 awk '/^validate_openclaw_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_SE_UPGRADE"
 awk '/^execute_openclaw_lifecycle\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_SE_UPGRADE"
 cat "$REPO_ROOT/root/usr/libexec/openclaw-node.sh" >> "$HARNESS_SE_UPGRADE"
@@ -1528,6 +1533,7 @@ log_info() { :; }
 log_warn() { :; }
 log_error() { :; }
 EOF
+awk '/^oc_stage_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_STATIC_PRECHECK"
 awk '/^validate_openclaw_manifest\(\)/,/^\}$/' "$ENV_SCRIPT" >> "$HARNESS_STATIC_PRECHECK"
 cat >> "$HARNESS_STATIC_PRECHECK" <<EOF
 validate_openclaw_manifest "$SE_PRECHECK_DIR" "2026.9.1"

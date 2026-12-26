@@ -373,7 +373,17 @@ function validateManifest(pkgOrPath, targetVersion, nodeVersion, opts = {}) {
  */
 function computeIntegrity(file) {
   const hash = crypto.createHash('sha512');
-  hash.update(fs.readFileSync(file));
+  // 保持同步接口，避免在内存有限的路由器上一次性读取上百 MiB 的安装包。
+  const chunk = Buffer.allocUnsafe(128 * 1024);
+  const fd = fs.openSync(file, 'r');
+  try {
+    let size;
+    while ((size = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+      hash.update(chunk.subarray(0, size));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
   return `sha512-${hash.digest('base64')}`;
 }
 
