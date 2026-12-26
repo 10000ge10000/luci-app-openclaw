@@ -48,7 +48,7 @@ grep -Fq '已跳过关键字段补全' "$INIT_SCRIPT" \
 for fn in _ensure_critical_config _sync_token_after_doctor; do
 	def_line=$(grep -n "^[[:space:]]*${fn}() {" "$INIT_SCRIPT" | head -1 | cut -d: -f1)
 	[ -n "$def_line" ] || fail "$fn definition missing"
-	first_call=$(grep -nE "^[[:space:]]*${fn}[[:space:]]*$" "$INIT_SCRIPT" | head -1 | cut -d: -f1)
+	first_call=$(grep -nE "^[[:space:]]*${fn}([[:space:]]+\|\||[[:space:]]*$)" "$INIT_SCRIPT" | head -1 | cut -d: -f1)
 	[ -n "$first_call" ] || fail "$fn is never called"
 	[ "$first_call" -gt "$def_line" ] || fail "$fn is called at line $first_call before its definition at line $def_line"
 done
@@ -69,32 +69,43 @@ mkdir -p "$WORK"
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
-# 抽出内嵌的 node 脚本正文单独执行。
-# 边界: 紧跟 '"$NODE_BIN" -e "' 的下一行开始，到单独一行 '" 2>/dev/null' 之前。
-EXTRACT="$WORK/extract.js"
-cat > "$EXTRACT" <<'EXTRACT_EOF'
-const fs = require('fs');
-const src = fs.readFileSync(process.argv[2], 'utf8').split('\n');
-let start = -1;
-for (let i = 1; i < src.length; i++) {
-  if (src[i].includes('"$NODE_BIN" -e "') && src[i - 1].startsWith('OC_SYNC_PORT=')) { start = i + 1; break; }
+# 运行完整 Shell 函数，保留所有引号、变量展开和退出码。仅把绝对文件路径
+# 映射到工作树，替换 UCI、logger 和 chown，测试不能触碰宿主的服务和账号。
+FIXUPS="$REPO_ROOT/root/usr/share/openclaw/oc-config-fixups.js"
+export FIXUPS NODE_BIN
+HARNESS="$WORK/sync.sh"
+awk '
+	/^sync_uci_to_json\(\)/ { grab=1 }
+	/^_oc_read_listeners\(\)/ { grab=0 }
+	/^[[:space:]]*_ensure_critical_config\(\)/ { grab=2 }
+	grab { print }
+	grab==2 && /^\t}/ { exit }
+' "$INIT_SCRIPT" | sed 's|/usr/share/openclaw/oc-config-fixups.js|"$FIXUPS"|g' > "$HARNESS"
+cat >> "$HARNESS" <<'EOF'
+requested_port=$2; requested_bind=$3; port=$2; bind=$3; test_token=$4; CONFIG_FILE=$5
+OC_DATA=$(dirname "$CONFIG_FILE")
+OPENCLAW_STATE_DIR="$OC_DATA/.openclaw"
+OC_BASE_PATH="$OC_DATA"
+uci() {
+	case "$*" in
+		'-q get openclaw.main.port') echo "$requested_port" ;;
+		'-q get openclaw.main.bind') echo "$requested_bind" ;;
+		'-q get openclaw.main.token') echo "$test_token" ;;
+		'set openclaw.main.token='*) echo synced > "$OC_DATA/token-synced" ;;
+		'commit openclaw') return 0 ;;
+		*) return 1 ;;
+	esac
 }
-if (start < 0) { console.error('START NOT FOUND'); process.exit(1); }
-let end = -1;
-for (let i = start; i < src.length; i++) {
-  if (/^"\s*2>\/dev\/null$/.test(src[i])) { end = i; break; }
-}
-if (end < 0) { console.error('END NOT FOUND'); process.exit(1); }
-fs.writeFileSync(process.argv[3], src.slice(start, end).join('\n'));
-EXTRACT_EOF
-
-SYNC="$WORK/sync.js"
-"$NODE_BIN" "$EXTRACT" "$INIT_SCRIPT" "$SYNC" || fail "cannot extract the embedded sync script"
-"$NODE_BIN" --check "$SYNC" >/dev/null 2>&1 || fail "embedded sync script has a syntax error"
-
+logger() { :; }
+chown() { :; }
+"$1"
+EOF
+sh -n "$HARNESS" || fail "无法提取启动脚本"
 run_sync() {
-	OC_SYNC_PORT="$1" OC_SYNC_BIND="$2" OC_SYNC_TOKEN="$3" OC_SYNC_FILE="$4" \
-		"$NODE_BIN" "$SYNC" >/dev/null 2>&1
+	sh "$HARNESS" sync_uci_to_json "$@" >"$WORK/out" 2>&1
+}
+run_ensure() {
+	sh "$HARNESS" _ensure_critical_config 18789 lan tok "$1" >"$WORK/out" 2>&1
 }
 
 # 场景 1: 损坏配置 -> 必须中止且一字节不改
@@ -139,21 +150,7 @@ run_sync 18789 lan t3 "$EMPTY" || fail "sync should treat an empty file as a fre
 	|| fail "sync produced invalid JSON for a fresh install"
 
 # ── _ensure_critical_config 行为契约 ──
-# 边界: 'OC_SYNC_TOKEN="$critical_token" "$NODE_BIN" -e "' 的下一行，到以 '" 2>/dev/null' 开头的行之前。
-ENSURE="$WORK/ensure.js"
-awk '
-	/OC_SYNC_TOKEN="\$critical_token" "\$NODE_BIN" -e "/ { grab = 1; next }
-	grab && /^" 2>\/dev\/null/ { exit }
-	grab { print }
-' "$INIT_SCRIPT" > "$ENSURE.tpl"
-[ -s "$ENSURE.tpl" ] || fail "cannot extract _ensure_critical_config script"
-
-run_ensure() {
-	sed "s#\${CONFIG_FILE}#$1#g" "$ENSURE.tpl" > "$ENSURE"
-	OC_SYNC_TOKEN="tok" "$NODE_BIN" "$ENSURE" >/dev/null 2>&1
-}
-
-# 场景 5: 尾随逗号配置 -> 必须中止且一字节不改
+# 场景 5: 补全配置也应保留损坏的原件
 BAD2="$WORK/bad2.json"
 printf '{\n "gateway": { "port": 18789, },\n "models": { "providers": { "p": { "apiKey": "SECRET2" } } }\n}\n' > "$BAD2"
 before=$(cat "$BAD2")
@@ -172,4 +169,22 @@ if (j.models.providers.p.apiKey !== "KEEP2") { console.error("apiKey lost"); pro
 if (j.gateway.mode !== "local" || j.gateway.auth.token !== "tok") { console.error("critical fields missing"); process.exit(1); }
 ' "$GOOD2" || fail "_ensure_critical_config damaged a valid config"
 
+# #108 的现场组合：实际按 UCI 的 loopback 启动，JSON 却残留 lan。
+cat > "$GOOD" <<'EOF'
+{"gateway":{"port":18789,"bind":"lan","auth":{"mode":"token","token":"json-demo"},"controlUi":{"allowedOrigins":["https://ui.example"],"dangerouslyAllowHostHeaderOriginFallback":false}},"plugins":{"allow":["zai","telegram"]},"tools":{"profile":"full"},"acp":{"dispatch":{"enabled":true}}}
+EOF
+run_sync 29801 loopback older "$GOOD" || fail "loopback 同步失败"
+[ -f "$WORK/token-synced" ] || fail "未将现有 JSON 认证值同步到 UCI"
+"$NODE_BIN" -e '
+const j=require(process.argv[1]), g=j.gateway;
+if(g.port!==29801 || g.bind!=="loopback" || g.auth.token!=="json-demo") process.exit(1);
+if(g.controlUi.allowedOrigins.length!==1 || g.controlUi.dangerouslyAllowHostHeaderOriginFallback!==false) process.exit(1);
+if(j.tools.profile!=="full" || !j.acp.dispatch.enabled || j.plugins.allow.join(",")!=="zai,telegram") process.exit(1);
+' "$GOOD" || fail "未同步绑定，或意外覆盖其它设置"
+cp "$GOOD" "$WORK/before"
+if run_sync 70000 loopback demo "$GOOD"; then fail "接受了越界端口"; fi
+if run_sync 18789 custom demo "$GOOD"; then fail "接受了无 IPv4 地址的 custom 模式"; fi
+cmp "$GOOD" "$WORK/before" || fail "无效输入改写了配置"
+run_sync 18789 all demo "$GOOD" || fail "不兼容旧 all 模式"
+"$NODE_BIN" -e 'const g=require(process.argv[1]).gateway; if(g.bind!=="custom" || g.customBindHost!=="0.0.0.0") process.exit(1)' "$GOOD" || fail "all 映射错误"
 echo "ok"

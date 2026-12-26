@@ -621,6 +621,7 @@ function action_status()
 	-- procd 注册前中止时没有实例退出码，读取本次启动检查的分类。
 	if enabled == "1" and not result.gateway_running then
 		local messages = {
+			config_sync = "网关配置同步失败，请检查 JSON、绑定地址、写入权限和磁盘空间。",
 			node_exec = "服务用户执行 Node.js 失败，请运行 /etc/init.d/openclaw check_exec。",
 			node_missing = "未找到 Node.js，请先安装运行环境。",
 			node_version = "Node.js 版本不可用，请运行 openclaw-env node。",

@@ -152,7 +152,7 @@ grep -q "d.plugins.entries\['openclaw-weixin'\].enabled===true" root/etc/init.d/
 grep -q "openclaw-permissions.sh" root/etc/init.d/openclaw || fail "init.d must use permission helper"
 grep -q "fix_openclaw_state_permissions" root/etc/init.d/openclaw || fail "init.d final permission helper call missing"
 grep -Fq 'NODE_ICU_DATA="${NODE_BASE}/share/icu"' root/etc/init.d/openclaw || fail "doctor migration must run with Node ICU data"
-grep -q "Token 同步 (doctor 后): UCI -> JSON" root/etc/init.d/openclaw || fail "doctor must restore missing JSON token from UCI"
+grep -q -- '--ensure-gateway' root/etc/init.d/openclaw || fail "doctor must restore missing JSON token from UCI"
 grep -q 'OPENCLAW_GATEWAY_TOKEN="$gw_token"' root/etc/init.d/openclaw || fail "gateway must receive token env fallback"
 grep -q "clear_jiti_cache_on_start" root/etc/init.d/openclaw || fail "JITI cache cleanup must be opt-in to avoid slow startup"
 grep -q "procd_set_param term_timeout 2" root/etc/init.d/openclaw || fail "procd term timeout must be bounded for faster restart"

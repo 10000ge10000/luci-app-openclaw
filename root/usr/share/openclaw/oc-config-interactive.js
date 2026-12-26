@@ -329,6 +329,26 @@ function jsonSet(keyPath, value) {
   writeConfig(config);
 }
 
+// 端口和绑定同时受 UCI 与 JSON 管理。UCI 保存失败时恢复写入前的配置。
+function saveGatewaySetting(key, value, customHost) {
+  const config = readConfig();
+  const previous = structuredClone(config);
+  if (!config.gateway) config.gateway = {};
+  config.gateway[key] = value;
+  if (customHost) config.gateway.customBindHost = customHost;
+  writeConfig(config);
+  try {
+    execFileSync('uci', ['set', 'openclaw.main.' + key + '=' + value], { stdio: 'ignore' });
+    execFileSync('uci', ['commit', 'openclaw'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    try { execFileSync('uci', ['revert', 'openclaw.main.' + key], { stdio: 'ignore' }); } catch {}
+    writeConfig(previous);
+    console.log('UCI 保存失败，已恢复原网关配置。');
+    return false;
+  }
+}
+
 /**
  * 获取当前活跃模型
  */
@@ -469,10 +489,12 @@ async function restartGateway() {
       "  uci -q commit openclaw;",
       "  /etc/init.d/openclaw enable >/dev/null 2>&1 || true;",
       'fi;',
-      '/etc/init.d/openclaw restart_gateway >/dev/null 2>&1 || true;',
-      '/etc/init.d/openclaw start >/dev/null 2>&1 || true'
+      '/etc/init.d/openclaw restart_gateway >/dev/null 2>&1'
     ].join(' ')]);
-  } catch {}
+  } catch {
+    console.log('网关重载失败，请查看 logread -e openclaw。');
+    return;
+  }
 
   const spin = spinner({ text: 'Gateway 启动中，请稍候 (约 15-30 秒)...' });
   spin.start();
@@ -485,17 +507,10 @@ async function restartGateway() {
     await new Promise(r => setTimeout(r, 3000));
     waited += 3;
     try {
-      // 兼容 OpenWrt: 优先 ss，回退 netstat
-      let stdout = '';
-      try {
-        stdout = execSync('ss -tulnp 2>/dev/null', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-      } catch {
-        // ss 不存在，使用 netstat
-        try {
-          stdout = execSync('netstat -tulnp 2>/dev/null', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-        } catch {}
-      }
-      if (stdout && stdout.includes(`:${gwPort} `)) {
+      const status = execFileSync('lua', [
+        '/usr/lib/lua/openclaw/service.lua', 'listeners', NODE_BIN, String(gwPort), '0',
+      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      if (status.startsWith('running')) {
         spin.succeed(`Gateway 已重启成功 (${waited}秒)`);
         return;
       }
@@ -1680,8 +1695,11 @@ async function handleAdvancedConfig() {
           defaultValue: String(jsonGet('gateway.port') || '18789'),
         });
         if (newPort) {
-          jsonSet('gateway.port', parseInt(newPort));
-          try { execSync(`uci set openclaw.main.port="${newPort}" && uci commit openclaw`, { stdio: 'ignore' }); } catch {}
+          if (!/^\d{1,5}$/.test(newPort) || Number(newPort) < 1 || Number(newPort) > 65535) {
+            console.log('网关端口必须为 1 到 65535 之间的整数。');
+            break;
+          }
+          if (!saveGatewaySetting('port', Number(newPort))) break;
           console.log(`\n${C.green}✅ 端口已设置为 ${newPort}${C.reset}\n`);
           await askRestart();
         }
@@ -1695,7 +1713,7 @@ async function handleAdvancedConfig() {
             // 取值必须与 schema 的 gateway.bind 枚举一致:
             // auto/lan/loopback/custom/tailnet。旧选项 all 不被上游接受
             // (实测: gateway.bind: Invalid input)，监听所有接口用 custom。
-            { key: '1', label: 'lan', desc: '仅 LAN 接口 (推荐)', value: 'lan' },
+            { key: '1', label: 'lan', desc: '监听所有 IPv4 接口，请检查防火墙访问范围', value: 'lan' },
             { key: '2', label: 'loopback', desc: '仅本机访问', value: 'loopback' },
             { key: '3', label: 'auto', desc: '自动选择', value: 'auto' },
             { key: '4', label: 'custom', desc: '自定义地址 (0.0.0.0 = 所有接口)', value: 'custom' },
@@ -1703,12 +1721,15 @@ async function handleAdvancedConfig() {
           ],
         });
         if (bindChoice) {
+          let host;
           if (bindChoice.value === 'custom') {
-            const host = await input({ prompt: '监听地址', defaultValue: jsonGet('gateway.customBindHost') || '0.0.0.0' });
-            if (host) jsonSet('gateway.customBindHost', host);
+            host = await input({ prompt: '监听 IPv4 地址', defaultValue: jsonGet('gateway.customBindHost') || '0.0.0.0' });
+            if (!require('node:net').isIPv4(host)) {
+              console.log('请输入有效的 IPv4 地址，已保留原配置。');
+              break;
+            }
           }
-          jsonSet('gateway.bind', bindChoice.value);
-          try { execSync(`uci set openclaw.main.bind="${bindChoice.value}" && uci commit openclaw`, { stdio: 'ignore' }); } catch {}
+          if (!saveGatewaySetting('bind', bindChoice.value, host)) break;
           console.log(`\n${C.green}✅ 绑定地址已设置为 ${bindChoice.value}${C.reset}\n`);
           await askRestart();
         }

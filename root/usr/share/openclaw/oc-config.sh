@@ -12,16 +12,13 @@ CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; NC='\033[0m'
 OC_MENU_ENGINE="/usr/share/openclaw/oc-menu-engine.js"
 OC_INTERACTIVE="/usr/share/openclaw/oc-config-interactive.js"
 
-# ── 端口检查兼容函数 (ss 或 netstat) ──
-# check_port_listening <port> — 检查端口是否在监听，返回 0/1
+# 与状态页使用同一套网关进程识别，端口冲突时不能显示重启成功。
 check_port_listening() {
-	local p="$1"
-	if command -v ss >/dev/null 2>&1; then
-		ss -ltn 2>/dev/null | grep -q ":${p} "
-	else
-		netstat -tln 2>/dev/null | grep -q ":${p} "
-	fi
+	local status
+	status=$(lua /usr/lib/lua/openclaw/service.lua listeners "$NODE_BIN" "$1" 0 2>/dev/null) || return 1
+	case "$status" in running*) return 0 ;; *) return 1 ;; esac
 }
+
 # ── 路径 (OpenWrt 适配，支持自定义安装路径) ──
 # 从 UCI 配置读取自定义路径，环境变量可覆盖。
 # 注意 OC_INSTALL_PATH 历史上被当作“基础路径”传入，统一解析后再展开到 openclaw 根目录。
@@ -545,9 +542,10 @@ restart_gateway() {
 	port=$(json_get gateway.port)
 	port=${port:-18789}
 
-	# ── kill gateway 进程，让 procd respawn ──
-	/etc/init.d/openclaw restart_gateway >/dev/null 2>&1
-	/etc/init.d/openclaw start >/dev/null 2>&1
+	if ! /etc/init.d/openclaw restart_gateway >/dev/null 2>&1; then
+		echo "网关重载失败，请查看 logread -e openclaw。"
+		return 1
+	fi
 
 	# ── 等待端口恢复 (最多 30 秒，含端口释放 + Node.js 冷启动) ──
 	echo -e "  ${YELLOW}⏳ Gateway 启动中，请稍候 (约 15-30 秒)...${NC}"
@@ -2411,8 +2409,12 @@ advanced_menu() {
 								echo -e "  ${YELLOW}无效端口: 需在 1-65535 之间${NC}"
 							elif json_set "gateway.port" "$new_port"; then
 								# 仅在 JSON 写入成功后才同步 UCI，避免两边不一致
-								uci set openclaw.main.port="$new_port" 2>/dev/null
-								uci commit openclaw 2>/dev/null
+								if ! uci set openclaw.main.port="$new_port" 2>/dev/null || ! uci commit openclaw 2>/dev/null; then
+									uci revert openclaw.main.port 2>/dev/null || true
+									json_set "gateway.port" "$gw_port" || true
+									echo "UCI 保存失败，请检查原有设置。"
+									continue
+								fi
 								echo -e "  ${GREEN}✅ 端口已设置为 ${new_port}${NC}"
 								ask_restart
 							fi
@@ -2427,7 +2429,7 @@ advanced_menu() {
 				# 不被上游接受 (实测: gateway.bind: Invalid input)，
 				# 想监听所有接口应使用 custom + customBindHost。
 				echo -e "  ${CYAN}绑定地址选项:${NC}"
-				echo "    lan      - 仅 LAN 接口 (推荐)"
+				echo "    lan      - 监听所有 IPv4 接口，请检查防火墙访问范围"
 				echo "    loopback - 仅本机访问"
 				echo "    auto     - 自动选择"
 				echo "    custom   - 自定义地址 (可配合 0.0.0.0 监听所有接口)"
@@ -2439,13 +2441,26 @@ advanced_menu() {
 					if [ "$new_bind" = "all" ]; then
 						echo -e "  ${YELLOW}提示: OpenClaw 已不接受 all，已改用 custom + 0.0.0.0${NC}"
 						new_bind="custom"
-						json_set "gateway.customBindHost" "0.0.0.0" || true
+						json_set "gateway.customBindHost" "0.0.0.0" || continue
+					elif [ "$new_bind" = custom ]; then
+						local bind_host
+						bind_host=$(json_get gateway.customBindHost)
+						prompt_with_default "请输入监听 IPv4 地址" "${bind_host:-0.0.0.0}" bind_host
+						if ! "$NODE_BIN" -e 'process.exit(require("node:net").isIPv4(process.argv[1]) ? 0 : 1)' -- "$bind_host"; then
+							echo "请输入有效的 IPv4 地址，已保留原配置。"
+							continue
+						fi
+						json_set "gateway.customBindHost" "$bind_host" || continue
 					fi
 					case "$new_bind" in
 						auto|lan|loopback|custom|tailnet)
 							if json_set "gateway.bind" "$new_bind"; then
-								uci set openclaw.main.bind="$new_bind" 2>/dev/null
-								uci commit openclaw 2>/dev/null
+								if ! uci set openclaw.main.bind="$new_bind" 2>/dev/null || ! uci commit openclaw 2>/dev/null; then
+									uci revert openclaw.main.bind 2>/dev/null || true
+									json_set "gateway.bind" "$gw_bind" || true
+									echo "UCI 保存失败，请检查原有设置。"
+									continue
+								fi
 								echo -e "  ${GREEN}✅ 绑定地址已设置为 ${new_bind}${NC}"
 								ask_restart
 							fi

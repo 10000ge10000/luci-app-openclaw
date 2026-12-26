@@ -169,147 +169,39 @@ port=$(uci -q get openclaw.main.port || echo "18789")
 bind=$(uci -q get openclaw.main.bind || echo "lan")
 token=$(uci -q get openclaw.main.token || echo "")
 
-# 确保配置目录和文件存在 (路径已在脚本开头做 OverlayFS 重映射)
-mkdir -p "$(dirname "$CONFIG_FILE")" 2>/dev/null
+mkdir -p "$(dirname "$CONFIG_FILE")" || return 1
 if [ ! -f "$CONFIG_FILE" ]; then
-echo '{}' > "$CONFIG_FILE"
+	(umask 077; echo '{}' > "$CONFIG_FILE") || return 1
 fi
 
-# 尝试从 JSON 读取 token (用于双向同步检测)
-if [ -x "$NODE_BIN" ]; then
-	json_token=$("$NODE_BIN" -e "
-try{const d=JSON.parse(require('fs').readFileSync('${CONFIG_FILE}','utf8'));
-if(d.gateway&&d.gateway.auth&&d.gateway.auth.token)process.stdout.write(d.gateway.auth.token);}catch(e){}
-" 2>/dev/null)
-fi
-
-# v2026.4.10: 双向同步策略 - JSON 中的 token 优先
-# 原因: doctor --fix 或其他操作可能修改 JSON 中的 token
-# 如果 JSON 有 token 且与 UCI 不同，以 JSON 为准
-if [ -n "$json_token" ] && [ "$json_token" != "$token" ]; then
+# 已有认证值以 JSON 为准，特别是 Doctor 或控制台刚轮换过的值。
+json_token=$(oc_gateway_token)
+if [ -n "$json_token" ]; then
 	token="$json_token"
-	logger -t openclaw "Token 同步: JSON -> UCI"
+elif [ -z "$token" ]; then
+	token=$(openssl rand -hex 24 2>/dev/null) || return 1
 fi
-
-# UCI 和 JSON 都没有 token 时，生成一个新的
-if [ -z "$token" ]; then
-	token=$(head -c 24 /dev/urandom | hexdump -e '24/1 "%02x"' 2>/dev/null || openssl rand -hex 24 2>/dev/null || dd if=/dev/urandom bs=24 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n' | head -c 48)
-	logger -t openclaw "Token 生成: 新 token"
+# #108：嵌在双引号中的 JS 曾被一条带引号的注释截断，返回 0 却没有写回。
+# 直接调用模块并检查退出码，成功后才同步 UCI。
+if ! OC_SYNC_PORT="$port" OC_SYNC_BIND="$bind" OC_SYNC_TOKEN="$token" \
+	"$NODE_BIN" /usr/share/openclaw/oc-config-fixups.js "$CONFIG_FILE" --sync-gateway; then
+	logger -t openclaw "配置无效，已跳过 UCI 同步"
+	return 1
 fi
-
-# 如果仍然没有 token，生成一个新的
-if [ -z "$token" ]; then
-	token=$(head -c 24 /dev/urandom | hexdump -e '24/1 "%02x"' 2>/dev/null || openssl rand -hex 24 2>/dev/null || dd if=/dev/urandom bs=24 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n' | head -c 48)
+chown openclaw:openclaw "$CONFIG_FILE" || return 1
+if [ "$(uci -q get openclaw.main.token || true)" != "$token" ]; then
+	uci set openclaw.main.token="$token" && uci commit openclaw || return 1
 fi
-
-# 确保 token 写回 UCI
-local uci_token
-uci_token=$(uci -q get openclaw.main.token || echo "")
-if [ "$uci_token" != "$token" ]; then
-	uci set openclaw.main.token="$token"
-	uci commit openclaw 2>/dev/null
-fi
-
-# 使用 Node.js 写入 JSON (如果可用)
-if [ -x "$NODE_BIN" ]; then
-OC_SYNC_PORT="$port" OC_SYNC_BIND="$bind" OC_SYNC_TOKEN="$token" OC_SYNC_FILE="$CONFIG_FILE" \
-"$NODE_BIN" -e "
-const fs=require('fs');
-const f=process.env.OC_SYNC_FILE;
-let d={};
-// 配置存在但解析失败时必须中止，绝不能用 {} 继续往下写。
-// 否则本函数会把空对象连同下面的默认值一起落盘，用户的
-// models.providers(含 apiKey)、channels、plugins 全部丢失。
-// 本函数在每次 start_service 时自动执行，一旦退化影响面比手工操作大得多。
-let raw='';
-try{raw=fs.readFileSync(f,'utf8');}catch(e){raw='';}
-if(raw.trim()!==''){
-	try{
-		d=JSON.parse(raw);
-	}catch(e){
-		console.error('openclaw: 配置文件解析失败，已跳过 UCI 同步以避免覆盖: '+e.message);
-		process.exit(3);
-	}
-	if(d===null||typeof d!=='object'||Array.isArray(d)){
-		console.error('openclaw: 配置根节点不是对象，已跳过 UCI 同步');
-		process.exit(3);
-	}
+return 0
 }
-if(!d.gateway)d.gateway={};
-d.gateway.port=parseInt(process.env.OC_SYNC_PORT)||18789;
-d.gateway.bind=process.env.OC_SYNC_BIND||'lan';
-d.gateway.mode='local';
-if(!d.gateway.auth)d.gateway.auth={};
-d.gateway.auth.mode='token';
-d.gateway.auth.token=process.env.OC_SYNC_TOKEN||'';
-if(!d.gateway.controlUi)d.gateway.controlUi={};
-// allowInsecureAuth 已被上游退役 (2026.9.35+ 存在即为非法配置，Gateway 拒绝启动)，不再写入并清理残留
-delete d.gateway.controlUi.allowInsecureAuth;
-d.gateway.controlUi.dangerouslyAllowHostHeaderOriginFallback=true;
-if(!Array.isArray(d.gateway.controlUi.allowedOrigins))d.gateway.controlUi.allowedOrigins=['*'];
-// 清理 v2026.3.1+ 已废弃的字段，避免配置验证失败
-delete d.gateway.name;
-delete d.gateway.bonjour;
-delete d.gateway.plugins;
-// v2026.3.2: 禁用 ACP dispatch 防止路由器内存溢出
-if(!d.acp)d.acp={};
-if(!d.acp.dispatch)d.acp.dispatch={};
-d.acp.dispatch.enabled=false;
-// v2026.3.2: tools.profile 默认改为 messaging，路由器场景需强制 coding
-if(!d.tools)d.tools={};
-d.tools.profile='coding';
-// 禁用 OpenClaw 内置更新检查，防止 Control UI 显示升级横幅
-if(!d.update)d.update={};
-d.update.checkOnStart=false;
-// v2026.3.2: 迁移 Ollama provider 到原生 API
-if(d.models&&d.models.providers&&d.models.providers.ollama){const ol=d.models.providers.ollama;if(ol.api==='openai-chat-completions'||ol.api==='openai-completions')ol.api='ollama';if(ol.baseUrl&&ol.baseUrl.endsWith('/v1'))ol.baseUrl=ol.baseUrl.replace(/\/v1$/,'');if(ol.apiKey==='ollama')ol.apiKey='ollama-local';}
-// v2026.3.7: 清理已废弃的顶层配置键 (loadConfig() 现在会严格校验)
-['cli','commands.native','commands.nativeSkills','commands.ownerDisplay'].forEach(k=>{const ks=k.split('.');let o=d;for(let i=0;i<ks.length-1;i++){if(!o[ks[i]])return;o=o[ks[i]];}delete o[ks[ks.length-1]];});
-// v2026.4.5: 清理已废弃的配置别名 (BREAKING CHANGE)
-// 1. talk.* 命名空间废弃 (voiceId, apiKey)
-if(d.talk){delete d.talk.voiceId;delete d.talk.apiKey;}
-// 2. browser.ssrfPolicy.allowPrivateNetwork 废弃
-if(d.browser&&d.browser.ssrfPolicy){delete d.browser.ssrfPolicy.allowPrivateNetwork;}
-// 3. hooks.internal.handlers 废弃
-if(d.hooks&&d.hooks.internal){delete d.hooks.internal.handlers;}
-// 4. channel/group/room 的 allow 字段迁移到 enabled
-['channel','group','room'].forEach(k=>{if(d[k]){Object.keys(d[k]).forEach(id=>{if(d[k][id]&&typeof d[k][id].allow!=='undefined'){d[k][id].enabled=d[k][id].allow;delete d[k][id].allow;}});}});
-// 5. agents.defaults.cliBackends 废弃
-if(d.agents&&d.agents.defaults){delete d.agents.defaults.cliBackends;}
-// v2026.4.9: 自动同步 plugins.allow (解决 "plugins.allow is empty" 警告)
-if(!d.plugins)d.plugins={};
-if(!Array.isArray(d.plugins.allow))d.plugins.allow=[];
-delete d.plugins.installs;
-// v2026.5.x: 微信插件渠道名统一为 openclaw-weixin
-if(Array.isArray(d.plugins.allow)){
-	d.plugins.allow=d.plugins.allow.map(x=>x==='weixin'?'openclaw-weixin':x)
-		.filter((x,i,a)=>x&&a.indexOf(x)===i);
-}
-if(d.plugins&&d.plugins.entries&&d.plugins.entries.weixin){
-	if(!d.plugins.entries['openclaw-weixin'])d.plugins.entries['openclaw-weixin']=d.plugins.entries.weixin;
-	delete d.plugins.entries.weixin;
-}
-['channel','channels'].forEach(ns=>{
-	if(d[ns]&&d[ns].weixin){
-		if(!d[ns]['openclaw-weixin'])d[ns]['openclaw-weixin']=d[ns].weixin;
-		delete d[ns].weixin;
-	}
-});
-if(d.channels&&d.channels['openclaw-weixin']&&!d.plugins.allow.includes('openclaw-weixin')){
-	d.plugins.allow.push('openclaw-weixin');
-}
-// 始终信任 copilot-proxy (内置插件)
-if(!d.plugins.allow.includes('copilot-proxy'))d.plugins.allow.push('copilot-proxy');
-// 允许 LuCI 跨源与 Host-Header 访问 Control UI
-if(!d.gateway)d.gateway={};
-if(!d.gateway.controlUi)d.gateway.controlUi={};
-d.gateway.controlUi.dangerouslyAllowHostHeaderOriginFallback=true;
-if(!Array.isArray(d.gateway.controlUi.allowedOrigins))d.gateway.controlUi.allowedOrigins=['*'];
-fs.writeFileSync(f,JSON.stringify(d,null,2));
-" 2>/dev/null
-fi
 
-chown openclaw:openclaw "$CONFIG_FILE" 2>/dev/null || true
+oc_gateway_token() {
+	"$NODE_BIN" -e '
+		try {
+			const token = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).gateway?.auth?.token;
+			if (typeof token === "string") process.stdout.write(token);
+		} catch {}
+	' "$CONFIG_FILE" 2>/dev/null
 }
 
 # shell 只接收固定状态名和数字 PID，不解析 ss/netstat 的自由文本。
@@ -378,7 +270,10 @@ if [ "$OC_GW_STATE" = conflict ]; then
 fi
 
 	# 同步 UCI 到 JSON
-	sync_uci_to_json
+	if ! sync_uci_to_json; then
+		_oc_start_error config_sync "网关配置同步失败。请检查 JSON 格式、监听地址、权限和可用空间。"
+		return 1
+	fi
 
 	# 微信 npm 插件自愈注册：OpenClaw 2026.6.11 已把安装记录从
 	# openclaw.json 的 plugins.installs 迁移到 SQLite installed_plugin_index。
@@ -645,108 +540,34 @@ if(changed){
 	# v2026.4.10: doctor --fix 后确保关键配置字段存在
 	# doctor --fix 可能会删除或遗漏某些必要字段，需要补充
 	_ensure_critical_config() {
-		[ ! -f "$CONFIG_FILE" ] && return
-		[ ! -x "$NODE_BIN" ] && return
+		[ -f "$CONFIG_FILE" ] || return 1
 		local critical_token
-		critical_token=$(uci -q get openclaw.main.token || echo "")
-		OC_SYNC_TOKEN="$critical_token" "$NODE_BIN" -e "
-const fs = require('fs');
-const f = '${CONFIG_FILE}';
-let d = {};
-// 解析失败必须中止: 本函数每次启动都会执行，吞掉错误后写回 {} 会清空 apiKey / channels
-let raw = '';
-try { raw = fs.readFileSync(f, 'utf8'); } catch(e) { raw = ''; }
-if (raw.trim() !== '') {
-  try { d = JSON.parse(raw); } catch(e) {
-    console.error('openclaw: 配置文件解析失败，已跳过关键字段补全以避免覆盖: ' + e.message);
-    process.exit(3);
-  }
-  if (d === null || typeof d !== 'object' || Array.isArray(d)) {
-    console.error('openclaw: 配置根节点不是对象，已跳过关键字段补全');
-    process.exit(3);
-  }
-}
-
-// 确保 gateway.mode 存在
-if (!d.gateway) d.gateway = {};
-if (!d.gateway.mode) d.gateway.mode = 'local';
-
-// 确保端口和绑定配置
-if (!d.gateway.port) d.gateway.port = 18789;
-if (!d.gateway.bind) d.gateway.bind = 'lan';
-
-// 确保 controlUi 允许通过路由器局域网地址访问 (非 loopback 绑定)。
-// 注意: 不再写入 allowInsecureAuth —— 上游早已退役该字段，2026.9.35 起存在即视为非法配置，
-// Gateway 会拒绝启动 (已实测)；历史残留由 oc-config-fixups.js 在启动前删除。
-if (!d.gateway.controlUi) d.gateway.controlUi = {};
-if (d.gateway.controlUi.dangerouslyAllowHostHeaderOriginFallback !== true) d.gateway.controlUi.dangerouslyAllowHostHeaderOriginFallback = true;
-if (!Array.isArray(d.gateway.controlUi.allowedOrigins)) d.gateway.controlUi.allowedOrigins = ['*'];
-
-// 确保认证配置
-if (!d.gateway.auth) d.gateway.auth = {};
-if (!d.gateway.auth.mode) d.gateway.auth.mode = 'token';
-if (!d.gateway.auth.token && process.env.OC_SYNC_TOKEN) {
-  d.gateway.auth.token = process.env.OC_SYNC_TOKEN;
-}
-
-// 禁用 ACP dispatch (路由器内存有限)
-if (!d.acp) d.acp = {};
-if (!d.acp.dispatch) d.acp.dispatch = {};
-d.acp.dispatch.enabled = false;
-
-// 工具配置
-if (!d.tools) d.tools = {};
-d.tools.profile = 'coding';
-
-// 禁用更新检查
-if (!d.update) d.update = {};
-d.update.checkOnStart = false;
-
-fs.writeFileSync(f, JSON.stringify(d, null, 2));
-" 2>/dev/null || logger -t openclaw "配置文件无法解析，已跳过关键字段补全并保留原文件，请运行 openclaw config validate 检查"
-		chown openclaw:openclaw "$CONFIG_FILE" 2>/dev/null || true
+		critical_token=$(uci -q get openclaw.main.token || true)
+		OC_SYNC_TOKEN="$critical_token" OC_SYNC_PORT="$port" OC_SYNC_BIND="$bind" \
+			"$NODE_BIN" /usr/share/openclaw/oc-config-fixups.js "$CONFIG_FILE" --ensure-gateway || return 1
+		chown openclaw:openclaw "$CONFIG_FILE"
 	}
-	_ensure_critical_config
+	_ensure_critical_config || {
+		_oc_start_error config_sync "已跳过关键字段补全，配置校验或写入失败。"
+		return 1
+	}
 
-		# v2026.4.10: doctor --fix 后再次同步 token (关键!)
-		# doctor --fix 可能修改了 JSON 中的 token，必须同步回 UCI
-		# 否则 LuCI 显示的 token 与 Gateway 实际使用的 token 不一致
-		_sync_token_after_doctor() {
-			[ ! -f "$CONFIG_FILE" ] && return
-			[ ! -x "$NODE_BIN" ] && return
-			local json_token uci_token
-			json_token=$("$NODE_BIN" -e "
-try{const d=JSON.parse(require('fs').readFileSync('${CONFIG_FILE}','utf8'));
-if(d.gateway&&d.gateway.auth&&d.gateway.auth.token)process.stdout.write(d.gateway.auth.token);}catch(e){}
-			" 2>/dev/null)
-			uci_token=$(uci -q get openclaw.main.token || echo "")
+	_sync_token_after_doctor() {
+		local json_token uci_token
+		json_token=$(oc_gateway_token)
+		uci_token=$(uci -q get openclaw.main.token || true)
+		if [ -n "$json_token" ] && [ "$json_token" != "$uci_token" ]; then
+			uci set openclaw.main.token="$json_token" && uci commit openclaw || return 1
+			logger -t openclaw "Token 同步 (doctor 后): JSON -> UCI"
+		fi
+	}
+	_sync_token_after_doctor || {
+		_oc_start_error config_sync "网关认证同步失败"
+		return 1
+	}
 
-			# JSON 有 token 且与 UCI 不同时，以 JSON 为准更新 UCI
-			if [ -n "$json_token" ] && [ "$json_token" != "$uci_token" ]; then
-				uci set openclaw.main.token="$json_token"
-				uci commit openclaw 2>/dev/null
-				logger -t openclaw "Token 同步 (doctor 后): JSON -> UCI"
-			elif [ -z "$json_token" ] && [ -n "$uci_token" ]; then
-				OC_SYNC_TOKEN="$uci_token" OC_SYNC_FILE="$CONFIG_FILE" "$NODE_BIN" -e "
-const fs=require('fs');
-const f=process.env.OC_SYNC_FILE;
-let d;
-// 解析失败必须中止，不能用 {} 覆盖整份配置
-try{d=JSON.parse(fs.readFileSync(f,'utf8'));}catch(e){process.exit(3);}
-if(d===null||typeof d!=='object'||Array.isArray(d))process.exit(3);
-if(!d.gateway)d.gateway={};
-if(!d.gateway.auth)d.gateway.auth={};
-d.gateway.auth.mode=d.gateway.auth.mode||'token';
-d.gateway.auth.token=process.env.OC_SYNC_TOKEN;
-fs.writeFileSync(f, JSON.stringify(d, null, 2));
-				" 2>/dev/null && logger -t openclaw "Token 同步 (doctor 后): UCI -> JSON"
-				chown openclaw:openclaw "$CONFIG_FILE" 2>/dev/null || true
-			fi
-		}
-		_sync_token_after_doctor
-
-		# v2026.4.10: final permission fix before Gateway start
-		fix_openclaw_state_permissions 2>/dev/null || true
+	# 启动前检查状态目录权限。
+	fix_openclaw_state_permissions 2>/dev/null || true
 
 # 将 UCI bind 映射到 openclaw gateway --bind 参数
 local gw_bind="loopback"
@@ -976,7 +797,7 @@ echo "正在调用 openclaw-env setup..."
 
 restart_gateway() (
 	# 仅重载本实例。锁在子 shell 退出时释放，不修改 rc.common 的 trap。
-	local lock_dir="/tmp/openclaw-restart-gateway.lock" port pty_port
+	local lock_dir="/tmp/openclaw-restart-gateway.lock" port pty_port bind active_port active_bind
 	if ! mkdir "$lock_dir" 2>/dev/null; then
 		logger -t openclaw "restart_gateway 已在执行，跳过重复请求"
 		return 0
@@ -984,6 +805,15 @@ restart_gateway() (
 	trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
 	port=$(uci -q get openclaw.main.port || echo 18789)
 	pty_port=$(uci -q get openclaw.main.pty_port || echo 18793)
+	# SIGUSR1 不会改变 procd 中保存的 --port/--bind 参数。设置变化时要重新提交实例。
+	bind=$(uci -q get openclaw.main.bind || echo lan)
+	[ "$bind" != all ] || bind=custom
+	active_port=$(ubus call service list '{"name":"openclaw"}' 2>/dev/null | jsonfilter -e '@.openclaw.instances.gateway.command[5]' 2>/dev/null)
+	active_bind=$(ubus call service list '{"name":"openclaw"}' 2>/dev/null | jsonfilter -e '@.openclaw.instances.gateway.command[7]' 2>/dev/null)
+	if [ "$active_port" != "$port" ] || [ "$active_bind" != "$bind" ]; then
+		/etc/init.d/openclaw start
+		return $?
+	fi
 	_oc_read_listeners "$port" "$pty_port"
 	case "$OC_GW_STATE" in
 		conflict)
