@@ -315,8 +315,7 @@ do_backup_verify() {
 
 	# 覆盖清单校验 (覆盖 openclaw.json、SQLite、agent/session/auth/plugin/微信认证状态)
 	local entries
-	entries=$(tar -tzf "$archive_path" 2>/dev/null)
-	if [ -z "$entries" ]; then
+	if ! entries=$(tar -tzf "$archive_path" 2>/dev/null) || [ -z "$entries" ]; then
 		log_error "无法读取归档文件清单或归档为空: $archive_path"
 		return 1
 	fi
@@ -413,8 +412,7 @@ do_restore_state() {
 
 	# 1. 严格检查归档内路径安全 (拒绝绝对路径、..、异常 layout)
 	local entries
-	entries=$(tar -tzf "$archive_path" 2>/dev/null)
-	if [ -z "$entries" ]; then
+	if ! entries=$(tar -tzf "$archive_path" 2>/dev/null) || [ -z "$entries" ]; then
 		log_error "归档无法读取或为空: $archive_path"
 		return 1
 	fi
@@ -434,60 +432,67 @@ do_restore_state() {
 	# 2. 解到 State 同级临时目录 (隔离解包)
 	mkdir -p "$state_parent" 2>/dev/null || true
 	local staging_dir
-	staging_dir=$(mktemp -d "${state_parent}/.restore-stage-XXXXXX" 2>/dev/null || echo "${state_parent}/.restore-stage-$$-${RANDOM:-0}")
-	mkdir -p "$staging_dir"
-
-	if ! tar -xzf "$archive_path" -C "$staging_dir" 2>/dev/null; then
+	if ! staging_dir=$(mktemp -d "${state_parent}/.restore-stage-XXXXXX" 2>/dev/null); then
+		log_error "无法创建恢复临时目录"
+		return 1
+	fi
+	local unpacked="$staging_dir/unpacked"
+	if ! mkdir -m 700 "$unpacked" || ! tar -xzf "$archive_path" --no-same-owner -C "$unpacked" 2>/dev/null; then
 		rm -rf "$staging_dir" 2>/dev/null || true
-		log_error "归档解包到临时目录失败: $staging_dir"
+		log_error "归档解包到临时目录失败"
 		return 1
 	fi
 
-	# 3. 检查越界软硬链接
-	local bad_link=0
-	for l in $(find "$staging_dir" -type l 2>/dev/null); do
-		local l_target
-		l_target=$(readlink "$l" 2>/dev/null || true)
+	# 3. 只取唯一且层级最浅的配置，避免选中工作区或插件内的示例文件。
+	local staged_json restored_state_root
+	if ! find "$unpacked" -name openclaw.json -type f > "$staging_dir/configs"; then
+		rm -rf "$staging_dir"
+		return 1
+	fi
+	staged_json=$(awk -F/ '
+		!depth || NF < depth { depth = NF; path = $0; n = 1; next }
+		NF == depth { n++ }
+		END { if (n == 1) print path }
+	' "$staging_dir/configs")
+	if [ -z "$staged_json" ] || [ ! -s "$staged_json" ]; then
+		rm -rf "$staging_dir" 2>/dev/null || true
+		log_error "解包目录中未找到唯一的有效状态根配置"
+		return 1
+	fi
+	restored_state_root="$(dirname "$staged_json")"
+
+	# 4. 按最终要切换的目录判断链接，不能把解包目录中的其它子树当作有效目标。
+	local bad_link=0 l l_target
+	if ! find "$restored_state_root" -type l > "$staging_dir/links"; then
+		rm -rf "$staging_dir"
+		return 1
+	fi
+	while IFS= read -r l; do
+		l_target=$(readlink "$l" 2>/dev/null) || { bad_link=1; break; }
 		case "$l_target" in
 			"${OC_GLOBAL:-/opt/openclaw/global}/lib/node_modules/openclaw")
-				# plugins install 为插件 peerDependency 创建的链接，只指向 OpenClaw 自身
+				# plugins install 给 peerDependency 创建的链接。
 				;;
-			/*)
-				bad_link=1
-				log_error "检测到指向绝对路径的越界软链接: $l -> $l_target"
-				break
-				;;
+			/*) bad_link=1; break ;;
 			*)
-				# node_modules/.bin 等相对链接含 ..，按所在目录解析后留在解包目录内才算合法
-				if ! oc_path_within "$(dirname "$l")/$l_target" "$staging_dir"; then
+				if ! oc_path_within "$(dirname "$l")/$l_target" "$restored_state_root"; then
 					bad_link=1
-					log_error "检测到相对路径穿透的越界软链接: $l -> $l_target"
 					break
 				fi
 				;;
 		esac
-	done
+	done < "$staging_dir/links"
 	if [ "$bad_link" -eq 1 ]; then
+		log_error "恢复目录包含无效或越界链接"
 		rm -rf "$staging_dir" 2>/dev/null || true
 		return 1
 	fi
-
-	# 4. 定位解包产物中的 state 根目录
-	local staged_json
-	staged_json=$(find "$staging_dir" -name "openclaw.json" -type f 2>/dev/null | head -1)
-	if [ -z "$staged_json" ] || [ ! -s "$staged_json" ]; then
-		rm -rf "$staging_dir" 2>/dev/null || true
-		log_error "解包目录中未找到有效的 openclaw.json"
-		return 1
-	fi
-	local restored_state_root
-	restored_state_root="$(dirname "$staged_json")"
 
 	# 5. 核对解包后的关键数据有效性
 	local node_bin
 	node_bin="$(oc_find_node)"
 	if [ -x "$node_bin" ]; then
-		if ! "$node_bin" -e "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'))" "$staged_json" 2>/dev/null; then
+		if ! "$node_bin" -e "const c=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); if (!c || typeof c!=='object' || Array.isArray(c)) process.exit(1)" "$staged_json" 2>/dev/null; then
 			rm -rf "$staging_dir" 2>/dev/null || true
 			log_error "解包的 openclaw.json 不是合法 JSON 格式"
 			return 1
@@ -495,21 +500,38 @@ do_restore_state() {
 	fi
 
 	# 检查 SQLite、agent、session、auth、plugin、微信等已有主数据文件非空
-	for f in $(find "$restored_state_root" -type f \( -name "*.sqlite" -o -name "*.sqlite3" -o -name "*.db" -o -name "auth-profiles.json" \) 2>/dev/null); do
-		case "$f" in
-			*-shm|*-wal|*-journal) continue ;;
-		esac
-		if [ ! -s "$f" ]; then
-			rm -rf "$staging_dir" 2>/dev/null || true
-			log_error "恢复产物中包含空数据文件: $f"
+	local empty_data
+	if ! empty_data=$(find "$restored_state_root" -type f \( -name "*.sqlite" -o -name "*.sqlite3" -o -name "*.db" -o -name "auth-profiles.json" \) -size 0c -print 2>/dev/null) || [ -n "$empty_data" ]; then
+		rm -rf "$staging_dir" 2>/dev/null || true
+		log_error "存在空数据文件或无法检查恢复目录"
+		return 1
+	fi
+
+	# 6. 切换前就保留归档未包含的 workspace / npm。即便分区已满或不支持
+	# 硬链接，复制失败也只能影响候选目录，不能删除现有工作区。
+	local pre_backup="$staging_dir/previous"
+	local had_old_state=0 kept
+	if [ -e "$state_dir" ] || [ -L "$state_dir" ]; then
+		if [ ! -d "$state_dir" ] || [ -L "$state_dir" ] ||
+			{ [ -r /proc/mounts ] && awk -v dir="$state_dir" '$2 == dir || index($2, dir "/") == 1 {found = 1} END {exit !found}' /proc/mounts; }; then
+			rm -rf "$staging_dir"
+			log_error "状态目录不是普通目录或含有挂载点，已取消恢复"
 			return 1
 		fi
-	done
-
-	# 6. 原子目录切换
-	local pre_backup="${state_parent}/.state-pre-restore-$$-${RANDOM:-0}"
-	local had_old_state=0
-	if [ -e "$state_dir" ]; then
+		for kept in workspace npm; do
+			if { [ -e "$state_dir/$kept" ] || [ -L "$state_dir/$kept" ]; } &&
+				[ ! -e "$restored_state_root/$kept" ] && [ ! -L "$restored_state_root/$kept" ]; then
+				if ! cp -al "$state_dir/$kept" "$restored_state_root/$kept" 2>/dev/null; then
+					if ! cp -a "$state_dir/$kept" "$staging_dir/$kept" 2>/dev/null ||
+						! rm -rf "$restored_state_root/$kept" ||
+						! mv "$staging_dir/$kept" "$restored_state_root/$kept"; then
+						log_error "无法保留 $kept，已取消恢复，原目录未改动"
+						rm -rf "$staging_dir"
+						return 1
+					fi
+				fi
+			fi
+		done
 		had_old_state=1
 		if ! mv "$state_dir" "$pre_backup" 2>/dev/null; then
 			rm -rf "$staging_dir" 2>/dev/null || true
@@ -518,23 +540,8 @@ do_restore_state() {
 		fi
 	fi
 
-	local switch_ok=0
 	if mv "$restored_state_root" "$state_dir" 2>/dev/null; then
-		switch_ok=1
-	fi
-
-	if [ "$switch_ok" -eq 1 ]; then
 		rm -rf "$staging_dir" 2>/dev/null || true
-		if [ "$had_old_state" -eq 1 ]; then
-			# 2026.9.x 起备份不含 workspace 和 npm 插件目录，归档里没有的不能随旧目录一起删除
-			local kept
-			for kept in workspace npm; do
-				if [ -e "$pre_backup/$kept" ] && [ ! -e "$state_dir/$kept" ]; then
-					mv "$pre_backup/$kept" "$state_dir/$kept" 2>/dev/null || log_warn "未能保留 $kept 目录: $pre_backup/$kept"
-				fi
-			done
-			rm -rf "$pre_backup" 2>/dev/null || true
-		fi
 		if command -v oc_fix_state_permissions >/dev/null 2>&1; then
 			oc_fix_state_permissions "$state_dir" 2>/dev/null || true
 		elif [ -x /usr/libexec/openclaw-permissions.sh ]; then
@@ -545,13 +552,15 @@ do_restore_state() {
 		log_info "State 状态已安全原子恢复: $state_dir"
 		return 0
 	else
-		log_error "原子替换 State 目录失败，正在回滚保留原状态..."
-		rm -rf "$state_dir" 2>/dev/null || true
+		log_error "切换 State 目录失败"
 		if [ "$had_old_state" -eq 1 ]; then
-			mv "$pre_backup" "$state_dir" 2>/dev/null || true
+			if [ -e "$state_dir" ] || [ -L "$state_dir" ] || ! mv "$pre_backup" "$state_dir"; then
+				log_error "自动复位失败，请保留原始目录 $pre_backup"
+				return 1
+			fi
+			log_warn "原 State 状态已恢复，备份文件已保留"
 		fi
 		rm -rf "$staging_dir" 2>/dev/null || true
-		log_warn "原 State 状态已恢复，备份文件已保留"
 		return 1
 	fi
 }

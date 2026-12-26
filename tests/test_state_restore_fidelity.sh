@@ -114,6 +114,62 @@ grep -q '"archive"' "$STATE/openclaw.json" || fail "archive config must win"
 [ -f "$STATE/npm/projects/p/index.js" ] || fail "npm plugins missing from the archive must survive a restore"
 ls "$DATA"/.state-pre-restore-* >/dev/null 2>&1 && fail "restore must not leave the old state directory behind"
 
+# 归档中的工作区示例即便先被 find 枚举，也不能成为恢复根目录。
+new_src nested
+mkdir -p "$SRC/workspace/with spaces"
+echo '{"marker":"example"}' > "$SRC/workspace/with spaces/openclaw.json"
+echo db > "$SRC/workspace/with spaces/archive.db"
+pack nested "$SRC"
+reset_live
+restore nested
+[ "$RC" -eq 0 ] && grep -q '"archive"' "$STATE/openclaw.json" || fail "restore must choose the shallowest config"
+ln -s ../../outside "$SRC/a link with spaces"
+pack spacelink "$SRC"
+reset_live
+restore spacelink
+[ "$RC" -ne 0 ] && grep -q '"live"' "$STATE/openclaw.json" || fail "reject an escaping link even when the path has spaces"
+
+# 模拟硬链接不可用，普通复制也失败。旧目录和每个实际文件都要保住。
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/cp" <<'EOS'
+#!/bin/sh
+case "$1" in
+	-al) mkdir -p "$3"; exit 1 ;;
+	-a) [ "${FAIL_COPY:-}" != 1 ] || exit 1 ;;
+esac
+exec /bin/cp "$@"
+EOS
+chmod +x "$WORK/bin/cp"
+OLD_PATH=$PATH
+export PATH="$WORK/bin:$OLD_PATH"
+reset_live
+FAIL_COPY=1 restore noworkspace
+unset FAIL_COPY
+[ "$RC" -ne 0 ] && grep -q '"live"' "$STATE/openclaw.json" || fail "copy failure must abort before changing the active state"
+grep -qx 'my notes' "$STATE/workspace/AGENTS.md" && grep -qx plugin "$STATE/npm/projects/p/index.js" || fail "copy failure lost the live workspace or plugin"
+restore noworkspace
+[ "$RC" -eq 0 ] && grep -q '"archive"' "$STATE/openclaw.json" && grep -qx 'my notes' "$STATE/workspace/AGENTS.md" || fail "copy fallback must work without hard links"
+
+# 模拟切换失败。要能复位，也不能在复位失败后删除唯一剩下的旧目录。
+cat > "$WORK/bin/mv" <<'EOS'
+#!/bin/sh
+case "$1" in
+	*/unpacked/.openclaw) exit 1 ;;
+	*/previous) [ "${FAIL_RESET:-}" != 1 ] || exit 1 ;;
+esac
+exec /bin/mv "$@"
+EOS
+chmod +x "$WORK/bin/mv"
+reset_live
+restore noworkspace
+[ "$RC" -ne 0 ] && grep -q '"live"' "$STATE/openclaw.json" && grep -qx 'my notes' "$STATE/workspace/AGENTS.md" || fail "failed switch must restore the old state"
+FAIL_RESET=1 restore noworkspace
+unset FAIL_RESET
+export PATH="$OLD_PATH"
+[ "$RC" -ne 0 ] && grep -q '"live"' "$DATA"/.restore-stage-*/previous/openclaw.json || fail "double failure must keep the original directory available"
+grep -q '/previous' "$WORK/out" || fail "manual recovery needs the path to the preserved state"
+reset_live
+
 # 归档自带 workspace 时以归档为准
 new_src withworkspace
 mkdir -p "$SRC/workspace"
