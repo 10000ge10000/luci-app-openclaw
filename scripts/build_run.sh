@@ -78,12 +78,9 @@ else
 	( . /etc/uci-defaults/99-openclaw ) || { echo "初始化失败，请检查配置和存储空间。"; exit 1; }
 	rm -f /etc/uci-defaults/99-openclaw
 	rm -f /tmp/luci-indexcache /tmp/luci-modulecache/* /tmp/luci-indexcache.*.json 2>/dev/null || true
-	# 只重载本插件的配置终端。不能按命令行子串查找 PID。
-	PTY_PID=$(cat /var/run/openclaw-pty.pid 2>/dev/null || true)
-	case "$PTY_PID" in ''|*[!0-9]*|0|1) PTY_PID="" ;; esac
-	if [ -n "$PTY_PID" ] && [ -r "/proc/$PTY_PID/cmdline" ] &&
-		[ "$(tr '\0' '\n' < "/proc/$PTY_PID/cmdline" | sed -n '2p')" = /usr/share/openclaw/web-pty.js ]; then
-		kill "$PTY_PID" 2>/dev/null || true
+	# 和 opkg 的 postinst 一样重新提交实例，让 procd 根据参数和文件变化重载。
+	if [ "$(uci -q get openclaw.main.enabled 2>/dev/null || echo 0)" = 1 ]; then
+		/etc/init.d/openclaw start >/dev/null 2>&1 || echo "插件已安装，服务启动失败，请运行 /etc/init.d/openclaw check_exec 检查环境。"
 	fi
 fi
 if [ "$(cat /usr/share/openclaw/VERSION 2>/dev/null)" != "__PKG_VERSION__" ]; then

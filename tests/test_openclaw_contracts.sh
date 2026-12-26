@@ -66,6 +66,9 @@ fi
 grep -q "wechat.htm" Makefile || fail "Makefile must install wechat.htm"
 grep -q "luci-app-openclaw.json" Makefile || fail "Makefile must install rpcd ACL"
 grep -q "openclaw-permissions.sh" Makefile || fail "Makefile must install permission helper"
+grep -Fq 'procd_set_param file /usr/share/openclaw/web-pty.js' root/etc/init.d/openclaw || fail "procd 必须能识别终端脚本的变化"
+grep -Fq '/etc/init.d/openclaw start' scripts/build_run.sh || fail "apk 固件升级后要重新提交已启用的实例"
+if grep -q 'kill "$PTY_PID"' scripts/build_run.sh; then fail "安装程序不得自行终止 PID"; fi
 grep -q 'openclaw-permissions.sh fix-state "$${OC_DATA}/.openclaw"' Makefile || fail "postinst must repair existing OpenClaw state permissions after reinstall"
 grep -q '/etc/init.d/openclaw start >/dev/null 2>&1' Makefile || fail "postinst must restart enabled OpenClaw service after reinstall"
 grep -q 'openclaw-permissions.sh fix-state "${OC_DATA}/.openclaw"' scripts/build_ipk.sh || fail "release ipk postinst must repair existing OpenClaw state permissions after reinstall"

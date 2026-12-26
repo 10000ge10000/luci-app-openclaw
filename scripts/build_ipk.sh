@@ -192,7 +192,7 @@ cat > "$CTRL_DIR/postinst" << 'EOF'
 	# 如果用户原本启用了 OpenClaw，opkg reinstall/upgrade 后恢复服务。
 	if [ "$(uci -q get openclaw.main.enabled 2>/dev/null || echo 0)" = "1" ] && [ -x /etc/init.d/openclaw ]; then
 		/etc/init.d/openclaw enable >/dev/null 2>&1 || true
-		/etc/init.d/openclaw start >/dev/null 2>&1 || true
+		/etc/init.d/openclaw start >/dev/null 2>&1 || echo "插件已安装，服务启动失败，请运行 /etc/init.d/openclaw check_exec 检查环境。"
 	fi
 	
 	exit 0

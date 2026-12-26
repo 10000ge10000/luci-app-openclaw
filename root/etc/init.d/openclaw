@@ -641,6 +641,8 @@ fi
 
 procd_open_instance "pty"
 procd_set_param command "$NODE_BIN" /usr/share/openclaw/web-pty.js
+# 启动参数相同时，procd 也要比较终端服务脚本。更新插件后只重载有变化的实例。
+procd_set_param file /usr/share/openclaw/web-pty.js
 procd_set_param env \
 OC_CONFIG_PORT="$pty_port" \
 OC_PTY_TOKEN="$pty_token" \
