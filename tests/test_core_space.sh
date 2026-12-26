@@ -35,13 +35,13 @@ awk '/^do_setup\(\)/,/^}/' "$env_file" | awk '/oc_check_core_space 2048/ {space=
 grep -Fq 'setup|setup-offline|upgrade|node) _oc_fix_opt' "$env_file"
 if grep -q '^_oc_fix_opt$' "$env_file"; then exit 1; fi
 mkdir -p "$work/opt" "$work/overlay/upper/opt"
-awk '/^_oc_fix_opt\(\) \{/,/^}/' "$env_file" | sed "s|/opt|$work/opt|g; s|/overlay/upper$work/opt|$work/overlay/upper/opt|g" > "$work/probe.sh"
+awk '/^_oc_fix_opt\(\) \{/,/^}/' root/usr/libexec/openclaw-paths.sh | sed "s|/opt|$work/opt|g; s|/overlay/upper$work/opt|$work/overlay/upper/opt|g" > "$work/probe.sh"
 . "$work/probe.sh"
 OC_BASE_PATH="$work/opt"
 mount() { touch "$work/mounted"; }
 mkdir() { [ "$1" != -p ] || return 0; echo "$cause" >&2; return 1; }
 for cause in 'No space left on device' 'Read-only file system' 'Permission denied'; do
-	if _oc_fix_opt > /dev/null || [ -e "$work/mounted" ]; then exit 1; fi
+	if _oc_fix_opt > /dev/null 2>&1 || [ -e "$work/mounted" ]; then exit 1; fi
 done
 cause='Directory not empty'
 _oc_fix_opt

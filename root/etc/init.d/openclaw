@@ -44,20 +44,6 @@ else
 	CONFIG_FILE="${OC_DATA}/.openclaw/openclaw.json"
 fi
 
-# ── OverlayFS 兼容性修复 ──
-# Docker bind mount (/overlay/upper/opt/docker) 会导致 /opt 不可写
-# 解决: bind mount upper 层的 /opt 到合并视图的 /opt
-# 注意: 仅当基础路径为 /opt 时才需要此修复
-_oc_fix_opt() {
-	[ "$OC_BASE_PATH" != "/opt" ] && return 0
-	mkdir -p /opt/openclaw/.probe 2>/dev/null && { rmdir /opt/openclaw/.probe 2>/dev/null; return 0; }
-	if [ -d /overlay/upper/opt ]; then
-		mkdir -p /overlay/upper/opt/openclaw 2>/dev/null
-		mount --bind /overlay/upper/opt /opt 2>/dev/null && return 0
-	fi
-	return 1
-}
-
 NODE_BIN="${NODE_BASE}/bin/node"
 CONFIG_FILE="${OC_DATA}/.openclaw/openclaw.json"
 
@@ -239,7 +225,10 @@ if [ "${OC_PATH_INVALID:-0}" = 1 ]; then
 	_oc_start_error invalid_path "安装路径无效，请检查 openclaw.main.install_path"
 	return 1
 fi
-_oc_fix_opt
+if ! _oc_fix_opt; then
+	_oc_start_error storage "无法访问安装目录，请检查分区、剩余空间及挂载状态"
+	return 1
+fi
 if [ ! -f "$NODE_BIN" ]; then
 	_oc_start_error node_missing "未找到 Node.js: $NODE_BIN，请运行 openclaw-env setup"
 	return 1

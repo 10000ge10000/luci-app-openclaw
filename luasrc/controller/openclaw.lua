@@ -628,6 +628,7 @@ function action_status()
 			core_missing = "未找到 OpenClaw 入口，请检查安装路径或安装运行环境。",
 			same_port = "网关和配置终端不能使用同一端口。",
 			port_conflict = "启动时网关端口被占用，请检查端口后重新启动。",
+			storage = "无法写入安装目录，请检查挂载状态、目录权限和剩余空间。",
 			invalid_path = "安装路径无效，请检查 openclaw.main.install_path。"
 		}
 		local error_file = io.open("/var/run/openclaw-start.error", "r")
