@@ -174,9 +174,15 @@ reset_live
 new_src withworkspace
 mkdir -p "$SRC/workspace"
 echo 'from archive' > "$SRC/workspace/AGENTS.md"
+mkdir -p "$SRC/workspace/.shared"
+echo present > "$SRC/workspace/.shared/present"
 pack withworkspace "$SRC"
 reset_live
+mkdir -p "$STATE/workspace/.shared"
+echo kept > "$STATE/workspace/.shared/extra file"
 restore withworkspace
+[ "$RC" -eq 0 ] && grep -qx kept "$STATE/workspace/.shared/extra file" || fail "partial workspace snapshot must keep unarchived files"
+grep -qx present "$STATE/workspace/.shared/present" || fail "restore lost the archived workspace file"
 [ "$(cat "$STATE/workspace/AGENTS.md")" = "from archive" ] || fail "workspace in the archive must take precedence"
 [ ! -e "$STATE/workspace/workspace" ] || fail "the old workspace must not be nested into the restored one"
 

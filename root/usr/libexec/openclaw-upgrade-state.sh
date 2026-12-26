@@ -396,6 +396,26 @@ do_backup_verify() {
 }
 
 # ── 3. 安全恢复状态 (restore-state) ──
+# 上游设置 includeWorkspace=false 后，位于状态目录内的 workspace 仍可能
+# 出现在 state 归档中。只用归档覆盖同名文件，保留归档未包含的本地文件。
+oc_preserve_tree() {
+	local src="$1" dest="$2" scratch="$3" child
+	[ -e "$src" ] || [ -L "$src" ] || return 0
+	if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+		if ! cp -al "$src" "$scratch" 2>/dev/null; then
+			rm -rf "$scratch" || return 1
+			cp -a "$src" "$scratch" 2>/dev/null || return 1
+		fi
+		mv "$scratch" "$dest" || return 1
+	elif [ -d "$src" ] && [ ! -L "$src" ]; then
+		[ -d "$dest" ] && [ ! -L "$dest" ] && [ -r "$src" ] && [ -x "$src" ] || return 1
+		for child in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+			oc_preserve_tree "$child" "$dest/${child##*/}" "$scratch" || return 1
+		done
+	fi
+	return 0
+}
+
 do_restore_state() {
 	local archive_path="${1:-}"
 	local target_state_dir="${2:-}"
@@ -519,17 +539,12 @@ do_restore_state() {
 			return 1
 		fi
 		for kept in workspace npm; do
-			if { [ -e "$state_dir/$kept" ] || [ -L "$state_dir/$kept" ]; } &&
-				[ ! -e "$restored_state_root/$kept" ] && [ ! -L "$restored_state_root/$kept" ]; then
-				if ! cp -al "$state_dir/$kept" "$restored_state_root/$kept" 2>/dev/null; then
-					if ! cp -a "$state_dir/$kept" "$staging_dir/$kept" 2>/dev/null ||
-						! rm -rf "$restored_state_root/$kept" ||
-						! mv "$staging_dir/$kept" "$restored_state_root/$kept"; then
-						log_error "无法保留 $kept，已取消恢复，原目录未改动"
-						rm -rf "$staging_dir"
-						return 1
-					fi
-				fi
+			# npm 若有完整归档则按归档恢复，不能混用两版依赖树。
+			if [ "$kept" = npm ] && [ -d "$restored_state_root/npm" ]; then continue; fi
+			if ! oc_preserve_tree "$state_dir/$kept" "$restored_state_root/$kept" "$staging_dir/carry"; then
+				log_error "无法保留 $kept，已取消恢复，原目录未改动"
+				rm -rf "$staging_dir"
+				return 1
 			fi
 		done
 		had_old_state=1
