@@ -1,10 +1,10 @@
 #!/bin/sh
 # 打包清单一致性契约。
 #
-# 背景: 本项目有三条打包路径，各自独立维护安装清单:
+# 背景: 本项目有三条打包路径，.run 直接封装 .ipk:
 #   1. Makefile              — feeds / OpenWrt SDK 编译 (逐个 INSTALL_* 枚举)
 #   2. scripts/build_ipk.sh  — 本地 .ipk 构建 (大量使用 cp *.js / *.sh 通配)
-#   3. scripts/build_run.sh  — .run 自解压包构建 (同上)
+#   3. scripts/build_run.sh  — .run 自解压包构建 (复用 .ipk)
 #
 # 实测漂移: Makefile 只安装 oc-config.sh + web-pty.js，漏掉
 # oc-config-interactive.js 与 oc-menu-engine.js。Release 的 .ipk/.run 正常，
@@ -94,12 +94,11 @@ done
 
 [ -n "$FILES" ] || fail "no packageable source files detected (parser drift?)"
 
-# ── 三条路径逐一校验 ──
+# ── 逐一校验 SDK 和 IPK，.run 在后面校验完整产物 ──
 missing=""
 for rel in $FILES; do
 	covered "$rel" "$MK"  || missing="${missing}\n  Makefile        缺少 $rel"
 	covered "$rel" "$IPK" || missing="${missing}\n  build_ipk.sh    缺少 $rel"
-	covered "$rel" "$RUN" || missing="${missing}\n  build_run.sh    缺少 $rel"
 done
 
 if [ -n "$missing" ]; then
@@ -109,7 +108,7 @@ if [ -n "$missing" ]; then
 fi
 
 # ── ui/ 目录与 VERSION ──
-for s in "$MK" "$IPK" "$RUN"; do
+for s in "$MK" "$IPK"; do
 	grep -Fq 'share/openclaw/ui' "$s" || fail "$(basename "$s") must install the Web PTY ui/ directory"
 	grep -Fq 'VERSION' "$s" || fail "$(basename "$s") must ship the VERSION file"
 done
@@ -136,7 +135,7 @@ grep -Fq 'define Package/$(PKG_NAME)' "$MK" || fail "Makefile must define Packag
 
 # 新增的共享数据文件必须显式安装: build 脚本只 cp *.js 通配，
 # .json 不会被自动带上 (model-presets.json 曾因此漏装)。
-for s in "$MK" "$IPK" "$RUN"; do
+for s in "$MK" "$IPK"; do
 	for f in provider-catalog.json openclaw-compat.json; do
 		grep -Fq "$f" "$s" \
 			|| fail "$(basename "$s") must install $f (the *.js glob does not cover it)"
@@ -149,47 +148,74 @@ for f in oc-providers.js oc-config-fixups.js; do
 	grep -Fq "$f" "$MK" || fail "Makefile must install $f"
 done
 
-# 自定义 IPK 的 conffile 合并必须保留所有运行凭据、兼容控制台地址和用户选择的发布通道/锁定版本。
-for key in USER_PTY_TOKEN USER_CONSOLE_URL USER_CHANNEL USER_PIN_VERSION; do
-	grep -Fq "$key" "$IPK" || fail "build_ipk.sh must preserve $key during package upgrades"
-done
-grep -Fq 'uci set openclaw.main.pty_token="$USER_PTY_TOKEN"' "$IPK" || fail "IPK postinst must restore the existing PTY token"
-grep -Fq 'uci set openclaw.main.console_url="$USER_CONSOLE_URL"' "$IPK" || fail "IPK postinst must restore the existing console URL"
-grep -Fq 'uci set openclaw.main.channel="$USER_CHANNEL"' "$IPK" || fail "IPK postinst must restore the selected release channel"
-grep -Fq 'uci set openclaw.main.pin_version="$USER_PIN_VERSION"' "$IPK" || fail "IPK postinst must restore the pinned version"
+# 构建失败、缺文件、错误属主均应使测试失败，不能把打包错误当成跳过。
+BUILD_TMP=$(mktemp -d)
+trap 'rm -rf "$BUILD_TMP"' EXIT INT TERM
+sh "$IPK" "$BUILD_TMP" > "$BUILD_TMP/build.log" 2>&1 || {
+	cat "$BUILD_TMP/build.log" >&2
+	fail "构建 .ipk 或 .run 失败"
+}
+python3 - "$BUILD_TMP" "$REPO_ROOT" <<'PYTEST'
+import hashlib, io, pathlib, sys, tarfile
+out, repo = map(pathlib.Path, sys.argv[1:])
+version = (repo / "VERSION").read_text().strip()
+def unpack(data):
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        for m in tf:
+            assert m.uid == m.gid == 0, (m.name, m.uid, m.gid)
+            if m.isdir():
+                continue
+            path = pathlib.PurePosixPath(m.name)
+            assert not path.is_absolute() and ".." not in path.parts and m.isfile(), m.name
+            assert str(path) not in files, m.name
+            files[str(path)] = (tf.extractfile(m).read(), m.mode & 0o777)
+    return files
+ipk = unpack((out / f"luci-app-openclaw_{version}-1_all.ipk").read_bytes())
+control = unpack(ipk["control.tar.gz"][0])
+(out / "postinst").write_bytes(control["postinst"][0])
+assert control["conffiles"][0].strip() == b"/etc/config/openclaw"
+data = unpack(ipk["data.tar.gz"][0])
+header, payload = (out / f"luci-app-openclaw_{version}.run").read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)
+assert hashlib.sha256(payload).hexdigest().encode() in header
+assert (repo / "root/usr/libexec/openclaw-packages.sh").read_bytes() in header
+assert b"__FILE_LIST__" not in header and b"__PKG_VERSION__" not in header
+(out / "header").write_bytes(header)
+assert payload == (out / f"luci-app-openclaw_{version}-1_all.ipk").read_bytes(), ".run 内嵌文件与发布的 .ipk 不一致"
+assert data["etc/config/openclaw"][1] == 0o600
+assert data["usr/share/openclaw/VERSION"][0].decode().strip() == version
+for base, dest in [("root", ""), ("luasrc", "usr/lib/lua/luci/")]:
+    for p in (repo / base).rglob("*"):
+        if not p.is_file() or p.name.startswith("."):
+            continue
+        rel = str(p.relative_to(repo / base))
+        target = "usr/lib/lua/" + rel if base == "luasrc" and rel.startswith("openclaw/") else dest + rel
+        assert target in data and p.read_bytes() == data[target][0], target
+PYTEST
+sh -n "$BUILD_TMP/header"
+sh -n "$BUILD_TMP/postinst"
 
-# ── 真实构建产物校验 ──
-# 前面的检查都是静态文本比对，抓不到"脚本已改但产物仍缺文件"的情况
-# (例如同步失误)。这里实际构建一次 .ipk 并检查解包内容。
-# 需要 ar/tar，缺失时跳过而不是误报。
-if command -v ar >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
-	BUILD_TMP=$(mktemp -d 2>/dev/null || echo "/tmp/oc-parity-build-$$")
-	mkdir -p "$BUILD_TMP"
-	cleanup_build() { rm -rf "$BUILD_TMP"; }
-	trap cleanup_build EXIT
-
-	if ( cd "$REPO_ROOT" && sh scripts/build_ipk.sh "$BUILD_TMP" ) >/dev/null 2>&1; then
-		IPK_FILE=$(ls "$BUILD_TMP"/*.ipk 2>/dev/null | head -1)
-		if [ -n "$IPK_FILE" ]; then
-			EXTRACT="$BUILD_TMP/extract"
-			mkdir -p "$EXTRACT"
-			( cd "$EXTRACT" && { ar x "$IPK_FILE" 2>/dev/null || tar xzf "$IPK_FILE" 2>/dev/null; } )
-			if [ -f "$EXTRACT/data.tar.gz" ]; then
-				mkdir -p "$EXTRACT/data"
-				tar xzf "$EXTRACT/data.tar.gz" -C "$EXTRACT/data" 2>/dev/null
-				SHARE="$EXTRACT/data/usr/share/openclaw"
-				for want in oc-config.sh oc-config-interactive.js oc-menu-engine.js web-pty.js oc-providers.js oc-config-fixups.js openclaw-package-contract.js provider-catalog.json openclaw-compat.json VERSION; do
-					[ -f "$SHARE/$want" ] \
-						|| fail "built .ipk is missing /usr/share/openclaw/$want"
-				done
-				[ -d "$SHARE/ui" ] || fail "built .ipk is missing /usr/share/openclaw/ui/"
-				for want in devices.lua console.lua backup.lua; do
-					[ -f "$EXTRACT/data/usr/lib/lua/openclaw/$want" ] \
-						|| fail "built .ipk is missing /usr/lib/lua/openclaw/$want"
-				done
-			fi
-		fi
-	fi
-fi
-
+# 从产物中取出配置处理段，只换掉目的目录，覆盖自定义路径及白名单外的选项。
+CONF="$BUILD_TMP/conf"
+mkdir "$CONF"
+sed -n '/OLD_CONFIG="\/etc\/config\/openclaw"/,/# 执行 uci-defaults/p' "$BUILD_TMP/postinst" | sed "s#/etc/config/#$CONF/#g" > "$BUILD_TMP/merge.sh"
+cat > "$CONF/openclaw" <<'EOF'
+config openclaw 'main'
+	option enabled '1'
+	option install_path '/mnt/usb/apps'
+	option token 'test-&-value'
+	option pty_token 'test-value'
+	option console_url 'https://example.test/custom/'
+	option channel 'latest'
+	option pin_version '2026.10.9'
+	option clear_jiti_cache_on_start '1'
+	# 额外配置必须保留
+	list custom 'one'
+EOF
+cp "$CONF/openclaw" "$BUILD_TMP/expected"
+cp "$REPO_ROOT/root/etc/config/openclaw" "$CONF/openclaw-opkg"
+sh "$BUILD_TMP/merge.sh" >/dev/null
+cmp "$CONF/openclaw" "$BUILD_TMP/expected" || fail "升级改写了已有配置"
+cmp "$CONF"/openclaw.*.bak "$BUILD_TMP/expected" || fail "配置备份不完整"
+[ "$(ls -l "$CONF/openclaw" | cut -c1-10)" = "-rw-------" ] || fail "配置权限不正确"
 echo "ok"

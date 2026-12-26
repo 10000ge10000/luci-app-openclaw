@@ -345,10 +345,10 @@ end
 local function wechat_python3_bootstrap_cmd(log_file)
 	return "if ! command -v python3 >/dev/null 2>&1; then " ..
 		"echo '未检测到 python3，正在尝试安装 python3-light...' >> " .. shellquote(log_file) .. "; " ..
-		"(opkg update && opkg install python3-light) >> " .. shellquote(log_file) .. " 2>&1 || true; " ..
+		"( . /usr/libexec/openclaw-packages.sh && oc_install_packages python3-light ) >> " .. shellquote(log_file) .. " 2>&1 || true; " ..
 		"fi; " ..
 		"if ! command -v python3 >/dev/null 2>&1; then " ..
-		"echo '❌ python3-light 自动安装失败，请手动执行: opkg update && opkg install python3-light' >> " .. shellquote(log_file) .. "; " ..
+		"echo '❌ python3-light 自动安装失败，请手动执行: opkg install python3-light 或 apk add python3-light' >> " .. shellquote(log_file) .. "; " ..
 		"echo 127 > /tmp/openclaw-wechat-install.exit; exit 0; " ..
 		"fi; "
 end

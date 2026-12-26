@@ -713,7 +713,7 @@ download_node() {
 	rm -rf "$tmp_extract" 2>/dev/null
 	ensure_mkdir "$tmp_extract"
 	if ! tar xf "$tmp_file" -C "$tmp_extract" 2>/dev/null; then
-		log_error "Node.js 解压失败，请确认已安装 GNU tar（opkg install tar）且下载文件完整"
+		log_error "Node.js 解压失败，请确认已安装 GNU tar（opkg install tar 或 apk add tar）且下载文件完整"
 		rm -rf "$dl_tmp_dir" 2>/dev/null || true
 		return 1 2>/dev/null || exit 1
 	fi
@@ -934,8 +934,7 @@ install_openclaw() {
 	# 检查 git 是否可用 (openclaw 部分依赖可能使用 git:// 协议)
 	if ! command -v git >/dev/null 2>&1; then
 		log_warn "未检测到 git，正在尝试安装..."
-		opkg update >/dev/null 2>&1
-		opkg install git git-http 2>&1 | tail -3 || true
+		( . /usr/libexec/openclaw-packages.sh && oc_install_packages git git-http ) 2>&1 | tail -5 || true
 		if command -v git >/dev/null 2>&1; then
 			log_info "git 安装成功"
 		else

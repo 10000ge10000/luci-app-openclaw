@@ -72,12 +72,7 @@ jobs:
           # 护栏建好了却不阻断发布，等于没建。
           sh tests/run_all.sh
 
-      - name: Build .run installer (online)
-        run: |
-          chmod +x scripts/build_run.sh
-          sh scripts/build_run.sh dist
-
-      - name: Build .ipk package
+      - name: Build .ipk and .run packages
         run: |
           chmod +x scripts/build_ipk.sh
           sh scripts/build_ipk.sh dist

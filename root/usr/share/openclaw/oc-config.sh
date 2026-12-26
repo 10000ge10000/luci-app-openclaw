@@ -1365,14 +1365,13 @@ configure_feishu() {
 	if ! command -v python3 >/dev/null 2>&1; then
 		echo -e "  ${YELLOW}⚠️  飞书插件需要 Python 3 支持${NC}"
 		echo -e "  ${CYAN}正在尝试安装 python3-light...${NC}"
-		opkg update >/dev/null 2>&1
 		# 使用 python3-light 减少安装体积 (约 2MB vs 完整版 30MB+)
-		opkg install python3-light 2>&1 | tail -5 || true
+		( . /usr/libexec/openclaw-packages.sh && oc_install_packages python3-light ) 2>&1 | tail -5 || true
 		if command -v python3 >/dev/null 2>&1; then
 			echo -e "  ${GREEN}✅ Python 3 安装成功${NC}"
 		else
 			echo -e "  ${RED}❌ Python 3 安装失败${NC}"
-			echo -e "  ${YELLOW}请手动安装: opkg install python3-light${NC}"
+			echo -e "  ${YELLOW}请手动安装: opkg install python3-light 或 apk add python3-light${NC}"
 			echo ""
 			prompt_with_default "是否继续尝试安装飞书? (y/n)" "n" continue_install
 			if ! confirm_yes "$continue_install"; then

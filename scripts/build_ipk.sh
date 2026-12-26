@@ -4,6 +4,7 @@
 # 用法: sh scripts/build_ipk.sh [output_dir]
 # ============================================================================
 set -e
+export COPYFILE_DISABLE=1
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 PKG_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
@@ -30,6 +31,7 @@ mkdir -p "$DATA_DIR"
 # UCI config
 mkdir -p "$DATA_DIR/etc/config"
 cp "$PKG_DIR/root/etc/config/openclaw" "$DATA_DIR/etc/config/"
+chmod 600 "$DATA_DIR/etc/config/openclaw"
 
 # UCI defaults
 mkdir -p "$DATA_DIR/etc/uci-defaults"
@@ -124,66 +126,32 @@ EOF
 cat > "$CTRL_DIR/postinst" << 'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] || {
-	# ══════════════════════════════════════════════════════════════
-	# 配置文件冲突处理 (opkg 将新配置保存为 .opkg 后缀)
-	# ══════════════════════════════════════════════════════════════
-	# opkg 配置文件冲突处理流程:
-	# 1. opkg 检测到 /etc/config/openclaw 已存在且内容不同
-	# 2. opkg 保留旧配置，将新配置保存为 /etc/config/openclaw-opkg
-	# 3. postinst 需要合并用户配置到新配置文件
-	
+	# opkg 已经保留用户配置，新默认值在 -opkg。不要用字段白名单重建：
+	# 自定义路径、插件扩展选项、注释和含特殊字符的值都应原样保留。
 	OLD_CONFIG="/etc/config/openclaw"
 	NEW_CONFIG="/etc/config/openclaw-opkg"
-	
-	if [ -f "$NEW_CONFIG" ]; then
-		echo "检测到配置文件冲突，正在智能合并..."
-		
-		# 步骤1: 从旧配置中提取用户设置 (在替换之前!)
-		# 使用 sed 直接解析 UCI 格式，不依赖 uci 命令
-		USER_ENABLED=$(sed -n "s/^\s*option\s\+enabled\s\+['\"]\\?\\([^'\"]*\\)['\"]\\?.*/\\1/p" "$OLD_CONFIG" 2>/dev/null | tail -1)
-		USER_PORT=$(sed -n "s/^\s*option\s\+port\s\+['\"]\\?\\([^'\"]*\\)['\"]\\?.*/\\1/p" "$OLD_CONFIG" 2>/dev/null | tail -1)
-		USER_BIND=$(sed -n "s/^\s*option\s\+bind\s\+['\"]\\?\\([^'\"]*\\)['\"]\\?.*/\\1/p" "$OLD_CONFIG" 2>/dev/null | tail -1)
-		USER_TOKEN=$(sed -n "s/^\s*option\s\+token\s\+['\"]\\?\\([^'\"]*\\)['\"]\\?.*/\\1/p" "$OLD_CONFIG" 2>/dev/null | tail -1)
-		USER_PTY_PORT=$(sed -n "s/^\s*option\s\+pty_port\s\+['\"]\\?\\([^'\"]*\\)['\"]\\?.*/\\1/p" "$OLD_CONFIG" 2>/dev/null | tail -1)
-		USER_PTY_TOKEN=$(sed -n "s/^\s*option\s\+pty_token\s\+['\"]\\?\\([^'\"]*\\)['\"]\\?.*/\\1/p" "$OLD_CONFIG" 2>/dev/null | tail -1)
-		USER_INSTALL_PATH=$(sed -n "s/^\s*option\s\+install_path\s\+['\"]\\?\\([^'\"]*\\)['\"]\\?.*/\\1/p" "$OLD_CONFIG" 2>/dev/null | tail -1)
-		USER_CONSOLE_URL=$(sed -n "s/^\s*option\s\+console_url\s\+['\"]\\?\\([^'\"]*\\)['\"]\\?.*/\\1/p" "$OLD_CONFIG" 2>/dev/null | tail -1)
-		USER_CHANNEL=$(sed -n "s/^\s*option\s\+channel\s\+['\"]\\?\\([^'\"]*\\)['\"]\\?.*/\\1/p" "$OLD_CONFIG" 2>/dev/null | tail -1)
-		USER_PIN_VERSION=$(sed -n "s/^\s*option\s\+pin_version\s\+['\"]\\?\\([^'\"]*\\)['\"]\\?.*/\\1/p" "$OLD_CONFIG" 2>/dev/null | tail -1)
-		
-		# 步骤2: 备份旧配置 (带时间戳)
+	if [ -f "$NEW_CONFIG" ] && [ ! -e "$OLD_CONFIG" ]; then
+		mv "$NEW_CONFIG" "$OLD_CONFIG" || exit 1
+	fi
+	[ ! -f "$OLD_CONFIG" ] || chmod 600 "$OLD_CONFIG" || exit 1
+	if [ -f "$NEW_CONFIG" ] && [ -s "$OLD_CONFIG" ]; then
 		BAK_FILE="/etc/config/openclaw.$(date +%Y%m%d%H%M%S).bak"
-		cp "$OLD_CONFIG" "$BAK_FILE" 2>/dev/null || true
+		cp "$OLD_CONFIG" "$BAK_FILE" || exit 1
+		chmod 600 "$BAK_FILE" || exit 1
 		echo "旧配置已备份到: $BAK_FILE"
 		# 时间戳备份含 Token，每次安装多一份，只保留最近 5 份
 		ls -1 /etc/config/openclaw.*.bak 2>/dev/null | grep -E '/openclaw\.[0-9]{14}\.bak$' | sort -r | tail -n +6 | while IFS= read -r old_bak; do
 			rm -f "$old_bak"
 		done
 		
-		# 步骤3: 使用新配置文件
-		mv "$NEW_CONFIG" "$OLD_CONFIG" 2>/dev/null || cp "$NEW_CONFIG" "$OLD_CONFIG" 2>/dev/null || true
-		rm -f "$NEW_CONFIG" 2>/dev/null || true
-		
-		# 步骤4: 合并用户设置到新配置
-		# 直接使用 sed 修改配置文件，兼容性更好
-		[ -n "$USER_ENABLED" ] && sed -i "s/^\(\s*option\s\+enabled\s\+\).*/\\1'$USER_ENABLED'/" "$OLD_CONFIG" 2>/dev/null || true
-		[ -n "$USER_PORT" ] && sed -i "s/^\(\s*option\s\+port\s\+\).*/\\1'$USER_PORT'/" "$OLD_CONFIG" 2>/dev/null || true
-		[ -n "$USER_BIND" ] && sed -i "s/^\(\s*option\s\+bind\s\+\).*/\\1'$USER_BIND'/" "$OLD_CONFIG" 2>/dev/null || true
-		[ -n "$USER_TOKEN" ] && sed -i "s/^\(\s*option\s\+token\s\+\).*/\\1'$USER_TOKEN'/" "$OLD_CONFIG" 2>/dev/null || true
-		[ -n "$USER_PTY_PORT" ] && sed -i "s/^\(\s*option\s\+pty_port\s\+\).*/\\1'$USER_PTY_PORT'/" "$OLD_CONFIG" 2>/dev/null || true
-		[ -n "$USER_INSTALL_PATH" ] && sed -i "s/^\(\s*option\s\+install_path\s\+\).*/\\1'$USER_INSTALL_PATH'/" "$OLD_CONFIG" 2>/dev/null || true
-		[ -n "$USER_PTY_TOKEN" ] && uci set openclaw.main.pty_token="$USER_PTY_TOKEN" 2>/dev/null || true
-		[ -n "$USER_CONSOLE_URL" ] && uci set openclaw.main.console_url="$USER_CONSOLE_URL" 2>/dev/null || true
-		[ -n "$USER_CHANNEL" ] && uci set openclaw.main.channel="$USER_CHANNEL" 2>/dev/null || true
-		[ -n "$USER_PIN_VERSION" ] && uci set openclaw.main.pin_version="$USER_PIN_VERSION" 2>/dev/null || true
-		uci commit openclaw 2>/dev/null || true
-		
-		echo "配置合并完成，用户设置已保留"
+		# 保留 opkg 提供的默认配置供管理员对照。新选项在读取时使用默认值。
+		echo "已保留原配置，新版默认配置位于 $NEW_CONFIG"
 	fi
-	
+
 	# 执行 uci-defaults 初始化脚本
 	if [ -f /etc/uci-defaults/99-openclaw ]; then
-		( . /etc/uci-defaults/99-openclaw ) && rm -f /etc/uci-defaults/99-openclaw
+		( . /etc/uci-defaults/99-openclaw ) || exit 1
+		rm -f /etc/uci-defaults/99-openclaw
 	fi
 	
 	# 清理 LuCI 缓存
@@ -195,7 +163,7 @@ cat > "$CTRL_DIR/postinst" << 'EOF'
 		/etc/init.d/openclaw \
 		/etc/profile.d/openclaw.sh \
 		/usr/bin/openclaw-env \
-		/usr/libexec/openclaw-permissions.sh \
+		/usr/libexec/openclaw-*.sh \
 		/usr/lib/lua/luci/controller/openclaw.lua \
 		/usr/lib/lua/luci/model/cbi/openclaw \
 		/usr/lib/lua/luci/view/openclaw \
@@ -221,10 +189,6 @@ cat > "$CTRL_DIR/postinst" << 'EOF'
 		/usr/libexec/openclaw-permissions.sh fix-state "${OC_DATA}/.openclaw" >/dev/null 2>&1 || true
 	fi
 	
-	# 重启 Web PTY (使其加载新文件和新 token)
-	PTY_PID=$(pgrep -f 'web-pty.js' 2>/dev/null | head -1)
-	[ -n "$PTY_PID" ] && kill "$PTY_PID" 2>/dev/null || true
-
 	# 如果用户原本启用了 OpenClaw，opkg reinstall/upgrade 后恢复服务。
 	if [ "$(uci -q get openclaw.main.enabled 2>/dev/null || echo 0)" = "1" ] && [ -x /etc/init.d/openclaw ]; then
 		/etc/init.d/openclaw enable >/dev/null 2>&1 || true
@@ -241,7 +205,7 @@ cat > "$CTRL_DIR/prerm" << 'EOF'
 [ -n "${IPKG_INSTROOT}" ] || {
 	# 升级前备份当前配置
 	if [ -f /etc/config/openclaw ]; then
-		cp /etc/config/openclaw /etc/config/openclaw.pre-upgrade.bak 2>/dev/null || true
+		(umask 077; cp /etc/config/openclaw /etc/config/openclaw.pre-upgrade.bak && chmod 600 /etc/config/openclaw.pre-upgrade.bak) || exit 1
 	fi
 }
 EOF
@@ -263,9 +227,9 @@ cat > "$CTRL_DIR/conffiles" << 'EOF'
 /etc/config/openclaw
 EOF
 
-(cd "$CTRL_DIR" && tar czf "$STAGING/control.tar.gz" .)
+(cd "$CTRL_DIR" && tar --owner=0 --group=0 --numeric-owner -czf "$STAGING/control.tar.gz" .)
 
-# ── 组装 .ipk (ar 格式) ──
+# ── 组装 .ipk ──
 mkdir -p "$OUT_DIR"
 IPK_FILE="$OUT_DIR/${PKG_NAME}_${PKG_VERSION}-${PKG_RELEASE}_all.ipk"
 
@@ -275,7 +239,7 @@ echo "2.0" > "$STAGING/debian-binary"
 rm -f "$IPK_FILE"
 
 # 组装 .ipk — OpenWrt opkg 使用 tar.gz 格式 (非 Debian 的 ar 格式)
-(cd "$STAGING" && tar czf "$IPK_FILE" debian-binary control.tar.gz data.tar.gz)
+(cd "$STAGING" && tar --owner=0 --group=0 --numeric-owner -czf "$IPK_FILE" debian-binary control.tar.gz data.tar.gz)
 
 IPK_SIZE=$(wc -c < "$IPK_FILE" | tr -d ' ')
 echo ""
@@ -286,7 +250,7 @@ echo "安装大小: ${INSTALLED_SIZE} KB"
 echo ""
 echo "安装方法: opkg install ${PKG_NAME}_${PKG_VERSION}-${PKG_RELEASE}_all.ipk"
 
-# ── 同步构建 .run 包 ──
-echo ""
-echo "=== 同步构建 .run 包 ==="
-"$SCRIPT_DIR/build_run.sh" "$OUT_DIR"
+if [ "${2:-}" != --ipk-only ]; then
+	echo "=== 同步构建 .run 包 ==="
+	sh "$SCRIPT_DIR/build_run.sh" "$OUT_DIR" "$IPK_FILE"
+fi

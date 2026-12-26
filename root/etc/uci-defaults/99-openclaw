@@ -80,10 +80,13 @@ fi
 mkdir -p "${OC_INSTALL_PATH}/data/.openclaw"
 mkdir -p "${OC_INSTALL_PATH}/node"
 mkdir -p "${OC_INSTALL_PATH}/global"
-chown -R openclaw:openclaw "${OC_INSTALL_PATH}" 2>/dev/null || true
+# 升级管理插件时不递归改写整个 Node 和 npm 依赖树的属主。
+chown openclaw:openclaw "$OC_INSTALL_PATH" "$OC_INSTALL_PATH/data" "$OC_INSTALL_PATH/data/.openclaw" \
+	"$OC_INSTALL_PATH/node" "$OC_INSTALL_PATH/global" || exit 1
+chmod 600 /etc/config/openclaw || exit 1
 
 # 生成随机 Token (如果尚未设置)
-CURRENT_TOKEN=$(uci -q get openclaw.main.token)
+CURRENT_TOKEN=$(uci -q get openclaw.main.token || true)
 if [ -z "$CURRENT_TOKEN" ]; then
 	TOKEN=$(head -c 24 /dev/urandom | hexdump -e '24/1 "%02x"' 2>/dev/null || dd if=/dev/urandom bs=24 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n' | head -c 48)
 	uci set openclaw.main.token="$TOKEN"
@@ -91,7 +94,7 @@ if [ -z "$CURRENT_TOKEN" ]; then
 fi
 
 # 生成 PTY Token (如果尚未设置)
-CURRENT_PTY_TOKEN=$(uci -q get openclaw.main.pty_token)
+CURRENT_PTY_TOKEN=$(uci -q get openclaw.main.pty_token || true)
 if [ -z "$CURRENT_PTY_TOKEN" ]; then
 	PTY_TOKEN=$(head -c 24 /dev/urandom | hexdump -e '24/1 "%02x"' 2>/dev/null || dd if=/dev/urandom bs=24 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n' | head -c 48)
 	uci set openclaw.main.pty_token="$PTY_TOKEN"
@@ -100,7 +103,7 @@ fi
 
 # ── v2.3.2: 清理 2.3.1「检测升级」遗留的 npm 包元数据缓存 (每份约 28MB) ──
 # 安装/升级进行中时缓存仍在使用，跳过
-_oc_setup_pid=$(cat /tmp/openclaw-setup.pid 2>/dev/null)
+_oc_setup_pid=$(cat /tmp/openclaw-setup.pid 2>/dev/null || true)
 if [ -d "$OC_INSTALL_PATH/.npm-cache" ] && ! { [ -n "$_oc_setup_pid" ] && kill -0 "$_oc_setup_pid" 2>/dev/null; }; then
 	rm -rf "$OC_INSTALL_PATH/.npm-cache" "$OC_INSTALL_PATH"/.npm-cache-view.* 2>/dev/null
 fi
@@ -110,7 +113,7 @@ fi
 # 注意: 仅当 UCI 中 enabled='1' 或尚未设置 enabled 时才启用
 # 如果用户明确设置 enabled='0' (禁用)，则尊重用户选择
 if [ -x /etc/init.d/openclaw ]; then
-	OC_ENABLED=$(uci -q get openclaw.main.enabled)
+	OC_ENABLED=$(uci -q get openclaw.main.enabled || true)
 	# enabled='1' 或未设置时启用自启动；enabled='0' 时不操作
 	if [ "$OC_ENABLED" != "0" ]; then
 		/etc/init.d/openclaw enable 2>/dev/null
