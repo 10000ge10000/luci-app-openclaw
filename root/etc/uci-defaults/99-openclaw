@@ -83,6 +83,13 @@ for option in token pty_token; do
 done
 chmod 600 /etc/config/openclaw || exit 1
 
+# 旧包的 prerm 会在升级前按原权限复制配置。只收紧本插件生成的两种备份。
+for bak in /etc/config/openclaw.pre-upgrade.bak /etc/config/openclaw.*.bak; do
+	[ -f "$bak" ] && [ ! -L "$bak" ] || continue
+	printf '%s\n' "${bak##*/}" | grep -Eq '^openclaw\.(pre-upgrade|[0-9]{14})\.bak$' || continue
+	chmod 600 "$bak" || exit 1
+done
+
 # ── v2.3.2: 清理 2.3.1「检测升级」遗留的 npm 包元数据缓存 (每份约 28MB) ──
 # 安装/升级进行中时缓存仍在使用，跳过
 _oc_setup_pid=$(cat /tmp/openclaw-setup.pid 2>/dev/null || true)

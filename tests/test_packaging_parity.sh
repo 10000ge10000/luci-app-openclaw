@@ -218,4 +218,15 @@ sh "$BUILD_TMP/merge.sh" >/dev/null
 cmp "$CONF/openclaw" "$BUILD_TMP/expected" || fail "升级改写了已有配置"
 cmp "$CONF"/openclaw.*.bak "$BUILD_TMP/expected" || fail "配置备份不完整"
 [ "$(ls -l "$CONF/openclaw" | cut -c1-10)" = "-rw-------" ] || fail "配置权限不正确"
+for name in pre-upgrade 20261107112233 custom; do
+	touch "$CONF/openclaw.$name.bak"
+	chmod 644 "$CONF/openclaw.$name.bak"
+done
+ln -s openclaw.custom.bak "$CONF/openclaw.20261107112234.bak"
+sed -n '/^for bak in /,/^done$/p' "$REPO_ROOT/root/etc/uci-defaults/99-openclaw" | sed "s#/etc/config/#$CONF/#g" > "$BUILD_TMP/modes.sh"
+sh "$BUILD_TMP/modes.sh"
+for name in pre-upgrade 20261107112233; do
+	[ "$(ls -l "$CONF/openclaw.$name.bak" | cut -c1-10)" = "-rw-------" ] || fail "旧版自动备份权限未收紧"
+done
+[ "$(ls -l "$CONF/openclaw.custom.bak" | cut -c1-10)" = "-rw-r--r--" ] || fail "不得修改其他文件或跟随链接"
 echo "ok"
